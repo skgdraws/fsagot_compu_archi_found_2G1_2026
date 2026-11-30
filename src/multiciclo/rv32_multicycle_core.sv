@@ -32,6 +32,7 @@ module rv32_multicycle_core #(
     logic [31:0] pc;
     logic [31:0] instruction_pc;
     logic [31:0] instruction_register;
+    logic [31:0] raw_instruction_register;
     logic [2:0] instruction_length_register;
     logic [2:0] decoded_instruction_length;
     logic [31:0] next_pc;
@@ -66,8 +67,12 @@ module rv32_multicycle_core #(
     logic [4:0] fp_exception_flags;
     logic fp_model_writes_fp, fp_model_writes_integer, fp_model_valid;
     logic [31:0] csr_read_value;
+    logic [31:0] csr_trap_vector, csr_exception_pc;
     logic csr_address_valid, csr_write_requested, csr_write_illegal;
     logic csr_write_enable;
+    logic machine_return_enable;
+    logic trap_enter;
+    logic [31:0] trap_cause, trap_value;
     logic [2:0] csr_frm;
     logic [31:0] alu_a, alu_b, alu_result;
     logic alu_zero;
@@ -77,6 +82,10 @@ module rv32_multicycle_core #(
     logic [7:0] data_write_strobe;
     logic [63:0] data_write;
     logic [31:0] formatted_load;
+    logic [31:0] computed_effective_address, access_address;
+    logic [32:0] access_end_address;
+    logic [3:0] access_bytes;
+    logic memory_access_fault;
     logic branch_taken;
     logic unsupported_instruction;
     logic misaligned_access;
@@ -178,7 +187,14 @@ module rv32_multicycle_core #(
             (instruction_class == 3'd4)
         ),
         .write_enable(csr_write_enable),
+        .trap_enter(trap_enter),
+        .trap_pc(instruction_pc),
+        .trap_cause(trap_cause),
+        .trap_value(trap_value),
+        .machine_return(machine_return_enable),
         .read_value(csr_read_value),
+        .trap_vector(csr_trap_vector),
+        .exception_pc(csr_exception_pc),
         .address_valid(csr_address_valid),
         .write_requested(csr_write_requested),
         .write_illegal(csr_write_illegal),
@@ -211,9 +227,12 @@ module rv32_multicycle_core #(
         else if (opcode == 7'b0110111)
             alu_b = immediate;
 
+        computed_effective_address = operand_a + immediate;
+        access_address = effective_address;
+        if (state == EXECUTE)
+            access_address = (instruction_class == 3'd5)
+                           ? operand_a : computed_effective_address;
         data_read_address = effective_address;
-        data_write_enable = ((state == MEMORY_WRITE) ||
-                             (state == ATOMIC_WRITE)) && writes_memory;
         data_write_strobe = 8'b0;
         data_write = (state == ATOMIC_WRITE)
                    ? {32'b0, atomic_write_value}
@@ -258,20 +277,117 @@ module rv32_multicycle_core #(
 
         unsupported_instruction = 1'b0;
 
+        access_bytes = 4'd1;
+        case (funct3)
+            3'b001, 3'b101: access_bytes = 4'd2;
+            3'b010: access_bytes = 4'd4;
+            3'b011: access_bytes = 4'd8;
+            default: access_bytes = 4'd1;
+        endcase
         misaligned_access = 1'b0;
         if ((opcode == 7'b0000011) || (opcode == 7'b0100011) ||
             (opcode == 7'b0000111) || (opcode == 7'b0100111)) begin
-            case (funct3)
-                3'b001, 3'b101: misaligned_access = effective_address[0];
-                3'b010: misaligned_access = |effective_address[1:0];
-                3'b011: misaligned_access = |effective_address[2:0];
+            case (access_bytes)
+                4'd2: misaligned_access = access_address[0];
+                4'd4: misaligned_access = |access_address[1:0];
+                4'd8: misaligned_access = |access_address[2:0];
                 default: misaligned_access = 1'b0;
             endcase
+        end else if (instruction_class == 3'd5) begin
+            misaligned_access = |access_address[1:0];
+            access_bytes = 4'd4;
         end
-        if (instruction_class == 3'd5)
-            misaligned_access = |operand_a[1:0];
 
+        access_end_address = {1'b0, access_address} + access_bytes;
+        memory_access_fault = (access_end_address > DMEM_BYTES);
+
+        trap_enter = 1'b0;
+        trap_cause = 32'b0;
+        trap_value = 32'b0;
+        case (state)
+            DECODE: begin
+                if (instruction_illegal || !decode_valid ||
+                    unsupported_instruction ||
+                    ((opcode == 7'b1110011) &&
+                     (instruction_register[14:12] != 3'b000) &&
+                     !csr_address_valid)) begin
+                    trap_enter = 1'b1;
+                    trap_cause = 32'd2;
+                    trap_value = raw_instruction_register;
+                end
+            end
+            EXECUTE: begin
+                if ((opcode == 7'b1110011) &&
+                    (instruction_register == 32'h0000_0073)) begin
+                    trap_enter = 1'b1;
+                    trap_cause = 32'd11;
+                end else if ((opcode == 7'b1110011) &&
+                             (instruction_register[14:12] != 3'b000) &&
+                             csr_write_illegal) begin
+                    trap_enter = 1'b1;
+                    trap_cause = 32'd2;
+                    trap_value = raw_instruction_register;
+                end else if ((instruction_class == 3'd4) &&
+                             (opcode != 7'b0000111) &&
+                             (opcode != 7'b0100111) &&
+                             !fp_model_valid) begin
+                    trap_enter = 1'b1;
+                    trap_cause = 32'd2;
+                    trap_value = raw_instruction_register;
+                end else if ((opcode == 7'b0000011) ||
+                             (opcode == 7'b0100011) ||
+                             (opcode == 7'b0000111) ||
+                             (opcode == 7'b0100111) ||
+                             (instruction_class == 3'd5)) begin
+                    if (misaligned_access) begin
+                        trap_enter = 1'b1;
+                        trap_cause = ((opcode == 7'b0000011) ||
+                                      (opcode == 7'b0000111))
+                                   ? 32'd4 : 32'd6;
+                        trap_value = access_address;
+                    end else if (memory_access_fault) begin
+                        trap_enter = 1'b1;
+                        trap_cause = ((opcode == 7'b0000011) ||
+                                      (opcode == 7'b0000111) ||
+                                      ((instruction_class == 3'd5) &&
+                                       (instruction_register[31:27] ==
+                                        5'b00010)))
+                                   ? 32'd5 : 32'd7;
+                        trap_value = access_address;
+                    end
+                end
+            end
+            MEMORY_READ: begin
+                if (memory_access_fault) begin
+                    trap_enter = 1'b1;
+                    trap_cause = 32'd5;
+                    trap_value = effective_address;
+                end
+            end
+            MEMORY_WRITE: begin
+                if (memory_access_fault) begin
+                    trap_enter = 1'b1;
+                    trap_cause = 32'd7;
+                    trap_value = effective_address;
+                end
+            end
+            ATOMIC_READ: begin
+                if (memory_access_fault) begin
+                    trap_enter = 1'b1;
+                    trap_cause = (instruction_register[31:27] == 5'b00010)
+                               ? 32'd5 : 32'd7;
+                    trap_value = effective_address;
+                end
+            end
+            default: begin end
+        endcase
+
+        data_write_enable = ((state == MEMORY_WRITE) ||
+                             (state == ATOMIC_WRITE)) && writes_memory &&
+                            !trap_enter;
         csr_write_enable = (state == CSR_WRITE);
+        machine_return_enable = (state == EXECUTE) &&
+                                (instruction_register == 32'h3020_0073);
         integer_write_enable = ((state == WRITEBACK) ||
                                 (state == ATOMIC_WRITE) ||
                                 (state == CSR_WRITE)) &&
@@ -285,6 +401,7 @@ module rv32_multicycle_core #(
             pc <= RESET_PC;
             instruction_pc <= RESET_PC;
             instruction_register <= 32'b0;
+            raw_instruction_register <= 32'b0;
             instruction_length_register <= 3'd4;
             next_pc <= RESET_PC;
             operand_a <= 32'b0;
@@ -304,25 +421,26 @@ module rv32_multicycle_core #(
             trap_pc <= 32'b0;
             retired_count <= 64'b0;
         end else if (!halted) begin
+            if (trap_enter) begin
+                trap <= 1'b1;
+                trap_pc <= instruction_pc;
+                pc <= csr_trap_vector;
+                state <= FETCH;
+                reservation_valid <= 1'b0;
+            end else begin
             case (state)
                 FETCH: begin
                     instruction_register <= decoded_instruction;
+                    raw_instruction_register <=
+                        (decoded_instruction_length == 3'd2)
+                        ? {16'b0, instruction_word[15:0]} : instruction_word;
                     instruction_pc <= pc;
                     instruction_length_register <= decoded_instruction_length;
                     state <= DECODE;
                 end
 
                 DECODE: begin
-                    if (instruction_illegal || !decode_valid ||
-                        unsupported_instruction ||
-                        ((opcode == 7'b1110011) &&
-                         (instruction_register[14:12] != 3'b000) &&
-                         !csr_address_valid)) begin
-                        trap <= 1'b1;
-                        trap_pc <= instruction_pc;
-                        halted <= 1'b1;
-                    end else if ((opcode == 7'b1110011) &&
-                                 (instruction_register[14:12] == 3'b000)) begin
+                    if (instruction_register == 32'h0010_0073) begin
                         trap <= 1'b1;
                         trap_pc <= instruction_pc;
                         halted <= 1'b1;
@@ -338,7 +456,12 @@ module rv32_multicycle_core #(
                 end
 
                 EXECUTE: begin
-                    if ((instruction_class == 3'd4) &&
+                    if (instruction_register == 32'h3020_0073) begin
+                        pc <= csr_exception_pc;
+                        state <= FETCH;
+                        retired_count <= retired_count + 64'd1;
+                        reservation_valid <= 1'b0;
+                    end else if ((instruction_class == 3'd4) &&
                         (opcode == 7'b0000111)) begin
                         effective_address <= operand_a + immediate;
                         state <= MEMORY_READ;
@@ -348,15 +471,9 @@ module rv32_multicycle_core #(
                         state <= MEMORY_WRITE;
                     end else if ((opcode == 7'b1110011) &&
                                  (instruction_register[14:12] != 3'b000)) begin
-                        if (csr_write_illegal) begin
-                            trap <= 1'b1;
-                            trap_pc <= instruction_pc;
-                            halted <= 1'b1;
-                        end else begin
-                            writeback_data <= csr_read_value;
-                            state <= csr_write_requested
-                                   ? CSR_WRITE : WRITEBACK;
-                        end
+                        writeback_data <= csr_read_value;
+                        state <= csr_write_requested
+                               ? CSR_WRITE : WRITEBACK;
                     end else if (instruction_class == 3'd5) begin
                         if (misaligned_access) begin
                             trap <= 1'b1;
@@ -531,6 +648,7 @@ module rv32_multicycle_core #(
                     halted <= 1'b1;
                 end
             endcase
+            end
         end
     end
 

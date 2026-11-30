@@ -43,8 +43,8 @@ RISC-V (`clang`/`llvm-objcopy` o GNU cross tools), asi que no se ejecuto una
 comparacion externa diferencial. La simulacion local con Questa comprueba el
 testbench SystemVerilog, no la conformidad completa de RV32GC.
 
-**Estado: nucleo multiciclo experimental con ejecucion parcial de RV32GC;
-todavia no es un procesador conforme.**
+**Estado: nucleos uniciclo y multiciclo experimentales con ejecucion parcial de
+RV32GC; no son implementaciones conformes.**
 `common/rv32c_decompressor.sv` expande las instrucciones C base de RV32GC
 (incluidos FLD/FLW/FSD/FSW comprimidos) y marca codificaciones reservadas.
 `common/rv32_instruction_decoder.sv` conecta esa expansion al decodificador
@@ -67,8 +67,9 @@ conformidad ni una comparacion diferencial.
 - `common/rv32_instruction_decoder.sv`: integra descompresion y decodificacion
   e indica si la instruccion mide 2 o 4 bytes.
 - `common/rv32_csr_file.sv`: CSR de maquina usados por este nucleo, `fcsr` y
-  contadores; las seis operaciones Zicsr y los flags sticky NV/DZ tienen pruebas.
-  No implementa el ciclo privilegiado completo, excepciones ni interrupciones.
+  contadores; las seis operaciones Zicsr, flags sticky NV/DZ, entrada de trap
+  sincrono a M-mode y retorno `MRET` tienen pruebas. No implementa interrupciones
+  ni el ciclo privilegiado completo.
 - `common/rv32_atomic_alu.sv`: todas las operaciones AMO.W, con LR.W/SC.W y
   reservas locales de un unico hart. No hay coherencia multiprocesador y los
   bits aq/rl no coordinan con otros agentes.
@@ -80,8 +81,15 @@ conformidad ni una comparacion diferencial.
   parcialmente `fflags` (NV/DZ; OF/UF/NX no estan completos).
 - `multiciclo/rv32_multicycle_core.sv`: nucleo multiciclo con ejecucion parcial
   de RV32I/M/C, A, F/D y CSR, mas `FENCE`/`FENCE.I`. Las operaciones atomicas no
-  tienen coherencia multiprocesador; el subconjunto FP y los CSR/traps tambien
-  son incompletos.
+  tienen coherencia multiprocesador; traps sincronos de excepcion y `MRET` se
+  soportan de forma parcial. El subconjunto FP y el entorno privilegiado siguen
+  incompletos.
+- `uniciclo/rv32_single_cycle_control.sv`: unidad de control combinacional para
+  seleccion de operandos, flujo de PC, accesos a memoria y clases de operacion.
+- `uniciclo/rv32_single_cycle_core.sv`: datapath combinacional RV32I/M/C con
+  ejecucion parcial de A, F/D y CSR; cada instruccion se completa en un ciclo
+  de reloj. Comparte ALU, memorias, bancos, decodificador y modelos de extension.
+  Los accesos de memoria son combinacionales y la FPU es solo para simulacion.
 
 `common/tb_rv32_common.sv` prueba los bancos, las cargas BIN/HEX, el fetch desde
 una direccion con desplazamiento de dos bytes y las escrituras de memoria.
@@ -99,12 +107,20 @@ redondeos implementados, NaN boxing y casos comunes NV/DZ.
 integrado comprueba LR/SC exitoso y fallido. `multiciclo/tb_rv32_multicycle_core.sv`
 verifica conversiones S/D, FADD/FADD.D, FLW/FSW/FLD/FSD y propagacion de DZ a
 `fflags`, usando la imagen `multiciclo/rv32_core_test.hex` desde la raiz.
+`uniciclo/tb_rv32_single_cycle_core.sv` ejecuta la misma imagen, comprueba los
+resultados enteros/FP/CSR y atomicos, y verifica traps por instruccion ilegal y
+acceso desalineado; sus imagenes auxiliares estan en `uniciclo/`.
+`multiciclo/tb_rv32_multicycle_trap.sv` verifica el trap ECALL, lectura de
+`mcause`/`mepc`, restauracion mediante `MRET`, y traps por instruccion ilegal,
+acceso desalineado y acceso fuera de rango sin escritura parcial de memoria.
 
 Queda pendiente la conformidad completa de F/D (FMA fusionada, todos los modos
-de redondeo y excepciones IEEE-754), el entorno privilegiado y la cobertura de
-plataforma de CSR, coherencia/ordenamiento multiprocesador de A, excepciones y
-pruebas diferenciales de ISA. Tampoco existen nucleos pipeline ni uniciclo.
-No considerar la implementacion compatible con RV32GC completo.
+de redondeo y excepciones IEEE-754), el entorno privilegiado, interrupciones y
+cobertura completa de CSR, coherencia/ordenamiento multiprocesador de A y pruebas
+diferenciales de ISA. El nucleo uniciclo usa
+memorias combinacionales, lo que no corresponde a bloques BRAM sincronicos de
+la mayoria de FPGA. Tampoco existe el nucleo pipeline. No considerar estas
+implementaciones compatibles con RV32GC completo.
 
 Referencias:
 
