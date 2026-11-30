@@ -285,7 +285,8 @@ module rv32_decoder_32 (
                 instruction_class = CLASS_SYSTEM;
                 if (funct3 == 3'b000) begin
                     decode_valid = (instruction == 32'h0000_0073) ||
-                                   (instruction == 32'h0010_0073);
+                                   (instruction == 32'h0010_0073) ||
+                                   (instruction == 32'h3020_0073);
                 end else begin
                     decode_valid = (funct3 == 3'b001) ||
                                    (funct3 == 3'b010) ||

@@ -1,6 +1,6 @@
 // Minimal machine-mode and floating-point CSR bank for a single simulation hart.
-// It is not a privileged-specification implementation: traps, interrupts and
-// privilege transitions must be added by a platform/core.
+// Synchronous machine traps and MRET are supported; interrupts and full
+// privilege-specification behavior are outside this model.
 module rv32_csr_file (
     input  logic        clk,
     input  logic        reset,
@@ -10,7 +10,14 @@ module rv32_csr_file (
     input  logic [4:0]  fp_flags,
     input  logic        fp_flags_write_enable,
     input  logic        write_enable,
+    input  logic        trap_enter,
+    input  logic [31:0] trap_pc,
+    input  logic [31:0] trap_cause,
+    input  logic [31:0] trap_value,
+    input  logic        machine_return,
     output logic [31:0] read_value,
+    output logic [31:0] trap_vector,
+    output logic [31:0] exception_pc,
     output logic        address_valid,
     output logic        write_requested,
     output logic        write_illegal,
@@ -36,6 +43,8 @@ module rv32_csr_file (
     assign csr_address = instruction[31:20];
     assign csr_operation = instruction[14:12];
     assign frm = fcsr[7:5];
+    assign trap_vector = {mtvec[31:2], 2'b00};
+    assign exception_pc = mepc;
 
     always_comb begin
         csr_source = (csr_operation[2])
@@ -128,7 +137,18 @@ module rv32_csr_file (
             mcycle <= 64'b0;
         end else begin
             mcycle <= mcycle + 64'd1;
-            if (write_enable && write_requested) begin
+            if (trap_enter) begin
+                mepc <= {trap_pc[31:1], 1'b0};
+                mcause <= trap_cause;
+                mtval <= trap_value;
+                mstatus[7] <= mstatus[3];
+                mstatus[3] <= 1'b0;
+                mstatus[12:11] <= 2'b11;
+            end else if (machine_return) begin
+                mstatus[3] <= mstatus[7];
+                mstatus[7] <= 1'b1;
+                mstatus[12:11] <= 2'b00;
+            end else if (write_enable && write_requested) begin
                 case (csr_address)
                     12'h001: fcsr[4:0] <= write_value[4:0];
                     12'h002: fcsr[7:5] <= write_value[2:0];

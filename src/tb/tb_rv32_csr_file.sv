@@ -8,7 +8,11 @@ module tb_rv32_csr_file;
     logic [4:0] fp_flags;
     logic fp_flags_write_enable;
     logic write_enable;
+    logic trap_enter;
+    logic [31:0] trap_pc, trap_cause, trap_value;
+    logic machine_return;
     logic [31:0] read_value;
+    logic [31:0] trap_vector, exception_pc;
     logic address_valid;
     logic write_requested;
     logic write_illegal;
@@ -36,6 +40,11 @@ module tb_rv32_csr_file;
         fp_flags = 5'b0;
         fp_flags_write_enable = 1'b0;
         write_enable = 1'b0;
+        trap_enter = 1'b0;
+        trap_pc = 32'b0;
+        trap_cause = 32'b0;
+        trap_value = 32'b0;
+        machine_return = 1'b0;
         repeat (2) @(posedge clk);
         #1 reset = 1'b0;
 
@@ -142,6 +151,25 @@ module tb_rv32_csr_file;
         csr_instruction(12'h777, 5'd0, 3'b010, 5'd1);
         if (address_valid || write_requested || write_illegal)
             $fatal(1, "Se acepto una direccion CSR no implementada");
+
+        trap_pc = 32'h123;
+        trap_cause = 32'd11;
+        trap_value = 32'h0BAD_C0DE;
+        trap_enter = 1'b1;
+        @(posedge clk);
+        #1 trap_enter = 1'b0;
+        csr_instruction(12'h341, 5'd0, 3'b010, 5'd1);
+        if (exception_pc != 32'h122 || dut.mcause != 32'd11 ||
+            dut.mtval != 32'h0BAD_C0DE || trap_vector != dut.mtvec ||
+            dut.mstatus[7] != dut.mstatus[3] ||
+            dut.mstatus[3] != 1'b0 || dut.mstatus[12:11] != 2'b11)
+            $fatal(1, "Entrada de trap de maquina no guardo estado");
+        machine_return = 1'b1;
+        @(posedge clk);
+        #1 machine_return = 1'b0;
+        if (dut.mstatus[3] != 1'b0 || dut.mstatus[7] != 1'b1 ||
+            dut.mstatus[12:11] != 2'b00)
+            $fatal(1, "MRET no restauro el estado de interrupciones");
 
         $display("Pruebas del banco CSR pasaron.");
         $finish;
