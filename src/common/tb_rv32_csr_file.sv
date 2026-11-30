@@ -5,6 +5,8 @@ module tb_rv32_csr_file;
     logic [31:0] instruction;
     logic [31:0] source_value;
     logic [63:0] retired_count;
+    logic [4:0] fp_flags;
+    logic fp_flags_write_enable;
     logic write_enable;
     logic [31:0] read_value;
     logic address_valid;
@@ -31,6 +33,8 @@ module tb_rv32_csr_file;
         instruction = 32'b0;
         source_value = 32'b0;
         retired_count = 64'd12;
+        fp_flags = 5'b0;
+        fp_flags_write_enable = 1'b0;
         write_enable = 1'b0;
         repeat (2) @(posedge clk);
         #1 reset = 1'b0;
@@ -48,6 +52,42 @@ module tb_rv32_csr_file;
         if (read_value != 32'h1234_5678 || write_requested)
             $fatal(1, "Error leyendo mscratch o CSRRS con x0");
 
+        // CSRRC and CSRRWI preserve the read-before-write behavior.
+        source_value = 32'h78;
+        csr_instruction(12'h340, 5'd2, 3'b011, 5'd7);
+        if (!write_requested || read_value != 32'h1234_5678)
+            $fatal(1, "CSRRC no leyo el valor previo");
+        write_enable = 1'b1;
+        @(posedge clk);
+        #1 write_enable = 1'b0;
+        source_value = 32'b0;
+        csr_instruction(12'h340, 5'd27, 3'b101, 5'd8);
+        if (!write_requested || read_value != 32'h1234_5600)
+            $fatal(1, "CSRRWI no implemento zimm");
+        write_enable = 1'b1;
+        @(posedge clk);
+        #1 write_enable = 1'b0;
+        csr_instruction(12'h340, 5'd0, 3'b010, 5'd9);
+        if (read_value != 32'd27 || write_requested)
+            $fatal(1, "CSRRWI no escribio el valor inmediato");
+
+        source_value = 32'h1237;
+        csr_instruction(12'h305, 5'd1, 3'b001, 5'd10);
+        write_enable = 1'b1;
+        @(posedge clk);
+        #1 write_enable = 1'b0;
+        csr_instruction(12'h305, 5'd0, 3'b010, 5'd10);
+        if (read_value != 32'h1234)
+            $fatal(1, "mtvec no limpio direccion/alineacion/reserved mode");
+        source_value = 32'h0103;
+        csr_instruction(12'h341, 5'd1, 3'b001, 5'd10);
+        write_enable = 1'b1;
+        @(posedge clk);
+        #1 write_enable = 1'b0;
+        csr_instruction(12'h341, 5'd0, 3'b010, 5'd10);
+        if (read_value != 32'h0102)
+            $fatal(1, "mepc no aplico alineacion compatible con C");
+
         // CSRRSI frm, zimm=3.
         csr_instruction(12'h002, 5'd3, 3'b110, 5'd0);
         if (!address_valid || !write_requested || read_value != 0)
@@ -57,6 +97,35 @@ module tb_rv32_csr_file;
         #1 write_enable = 1'b0;
         if (frm != 3'd3)
             $fatal(1, "frm no recibio el valor escrito");
+        csr_instruction(12'h002, 5'd1, 3'b111, 5'd0);
+        if (!write_requested || read_value != 32'd3)
+            $fatal(1, "CSRRCI no preparo el enmascaramiento de frm");
+        write_enable = 1'b1;
+        @(posedge clk);
+        #1 write_enable = 1'b0;
+        if (frm != 3'd2)
+            $fatal(1, "CSRRCI no limpio los bits solicitados");
+        fp_flags = 5'b01001;
+        fp_flags_write_enable = 1'b1;
+        @(posedge clk);
+        #1 fp_flags_write_enable = 1'b0;
+        csr_instruction(12'h001, 5'd0, 3'b010, 5'd1);
+        if (read_value[4:0] != 5'b01001)
+            $fatal(1, "fflags no acumulo NV/DZ");
+        fp_flags = 5'b00100;
+        fp_flags_write_enable = 1'b1;
+        @(posedge clk);
+        #1 fp_flags_write_enable = 1'b0;
+        if (dut.fcsr[4:0] != 5'b01101)
+            $fatal(1, "fflags no mantuvo el OR sticky");
+        csr_instruction(12'h001, 5'd8, 3'b111, 5'd0);
+        if (!write_requested || read_value[4:0] != 5'b01101)
+            $fatal(1, "CSRRCI no preparo la limpieza de fflags");
+        write_enable = 1'b1;
+        @(posedge clk);
+        #1 write_enable = 1'b0;
+        if (dut.fcsr[4:0] != 5'b00101)
+            $fatal(1, "CSRRCI no limpio DZ en fflags");
 
         // MISA y cycle son validos de solo lectura; CSR desconocido es ilegal.
         csr_instruction(12'h301, 5'd1, 3'b001, 5'd2);
@@ -67,6 +136,9 @@ module tb_rv32_csr_file;
         csr_instruction(12'h301, 5'd1, 3'b010, 5'd2);
         if (!address_valid || write_requested || !write_illegal)
             $fatal(1, "CSRRS intento modificar un CSR de solo lectura");
+        csr_instruction(12'hB02, 5'd0, 3'b010, 5'd2);
+        if (!address_valid || write_requested || read_value != retired_count[31:0])
+            $fatal(1, "minstret no es legible y de solo lectura");
         csr_instruction(12'h777, 5'd0, 3'b010, 5'd1);
         if (address_valid || write_requested || write_illegal)
             $fatal(1, "Se acepto una direccion CSR no implementada");

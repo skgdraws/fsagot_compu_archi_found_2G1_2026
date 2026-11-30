@@ -63,6 +63,7 @@ module rv32_multicycle_core #(
     logic [63:0] fp_operand_a, fp_operand_b, fp_operand_c;
     logic [63:0] fp_result;
     logic [31:0] fp_integer_result;
+    logic [4:0] fp_exception_flags;
     logic fp_model_writes_fp, fp_model_writes_integer, fp_model_valid;
     logic [31:0] csr_read_value;
     logic csr_address_valid, csr_write_requested, csr_write_illegal;
@@ -159,6 +160,7 @@ module rv32_multicycle_core #(
         .frm(csr_frm),
         .result(fp_result),
         .integer_result(fp_integer_result),
+        .exception_flags(fp_exception_flags),
         .writes_fp(fp_model_writes_fp),
         .writes_integer(fp_model_writes_integer),
         .valid(fp_model_valid)
@@ -170,6 +172,11 @@ module rv32_multicycle_core #(
         .instruction(instruction_register),
         .source_value(operand_a),
         .retired_count(retired_count),
+        .fp_flags(fp_exception_flags),
+        .fp_flags_write_enable(
+            (state == FP_WRITEBACK || state == WRITEBACK) &&
+            (instruction_class == 3'd4)
+        ),
         .write_enable(csr_write_enable),
         .read_value(csr_read_value),
         .address_valid(csr_address_valid),
@@ -252,7 +259,8 @@ module rv32_multicycle_core #(
         unsupported_instruction = 1'b0;
 
         misaligned_access = 1'b0;
-        if ((opcode == 7'b0000011) || (opcode == 7'b0100011)) begin
+        if ((opcode == 7'b0000011) || (opcode == 7'b0100011) ||
+            (opcode == 7'b0000111) || (opcode == 7'b0100111)) begin
             case (funct3)
                 3'b001, 3'b101: misaligned_access = effective_address[0];
                 3'b010: misaligned_access = |effective_address[1:0];

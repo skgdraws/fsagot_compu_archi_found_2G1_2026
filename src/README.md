@@ -43,15 +43,15 @@ RISC-V (`clang`/`llvm-objcopy` o GNU cross tools), asi que no se ejecuto una
 comparacion externa diferencial. La simulacion local con Questa comprueba el
 testbench SystemVerilog, no la conformidad completa de RV32GC.
 
-**Estado: nucleo multiciclo experimental y parcial; todavia no es un procesador
-RV32GC conforme.**
+**Estado: nucleo multiciclo experimental con ejecucion parcial de RV32GC;
+todavia no es un procesador conforme.**
 `common/rv32c_decompressor.sv` expande las instrucciones C base de RV32GC
 (incluidos FLD/FLW/FSD/FSW comprimidos) y marca codificaciones reservadas.
 `common/rv32_instruction_decoder.sv` conecta esa expansion al decodificador
-de 32 bits y proporciona la longitud de 2/4 bytes. Hay ejecucion parcial de A,
-CSR/Zicsr y F/D en el nucleo multiciclo. No declarar compatibilidad RV32GC
-completa hasta completar las instrucciones y excepciones pendientes y ejecutar
-pruebas diferenciales.
+de 32 bits y proporciona la longitud de 2/4 bytes. Las pruebas locales cubren
+las familias de instrucciones RV32F/D implementadas, AMO.W/LR.W/SC.W y las seis
+operaciones CSR register/immediate de Zicsr. Esto no sustituye pruebas de
+conformidad ni una comparacion diferencial.
 
 ## Modulos comunes disponibles
 
@@ -66,12 +66,18 @@ pruebas diferenciales.
 - `common/rv32c_decompressor.sv`: expande C a instrucciones RV32I/F/D de 32 bits.
 - `common/rv32_instruction_decoder.sv`: integra descompresion y decodificacion
   e indica si la instruccion mide 2 o 4 bytes.
-- `common/rv32_csr_file.sv`: subconjunto de CSR de maquina, `fcsr` y contadores
-  de simulacion; no implementa excepciones, interrupciones ni cambios de modo.
-- `common/rv32_atomic_alu.sv`: operaciones AMO.W para un unico hart; LR/SC y
-  reservas se resuelven localmente en el nucleo.
-- `common/rv32_fp_unit_model.sv`: modelo de simulacion parcial para F/D basado
-  en tipos reales del simulador; no es sintetizable ni bit-exacto IEEE-754.
+- `common/rv32_csr_file.sv`: CSR de maquina usados por este nucleo, `fcsr` y
+  contadores; las seis operaciones Zicsr y los flags sticky NV/DZ tienen pruebas.
+  No implementa el ciclo privilegiado completo, excepciones ni interrupciones.
+- `common/rv32_atomic_alu.sv`: todas las operaciones AMO.W, con LR.W/SC.W y
+  reservas locales de un unico hart. No hay coherencia multiprocesador y los
+  bits aq/rl no coordinan con otros agentes.
+- `common/rv32_fp_unit_model.sv`: familias F/D de aritmetica, FMA, conversion,
+  comparacion, sign-injection, minimo/maximo, clasificacion, movimiento y
+  loads/stores. Es un modelo de simulacion, no sintetizable ni bit-exacto:
+  emplea `real`/`shortreal`, no realiza FMA IEEE fusionada, solo aproxima
+  redondeo (solo `FCVT.W[U].S/D` usa `rm/frm`; el resto usa el host) y modela
+  parcialmente `fflags` (NV/DZ; OF/UF/NX no estan completos).
 - `multiciclo/rv32_multicycle_core.sv`: nucleo multiciclo con ejecucion parcial
   de RV32I/M/C, A, F/D y CSR, mas `FENCE`/`FENCE.I`. Las operaciones atomicas no
   tienen coherencia multiprocesador; el subconjunto FP y los CSR/traps tambien
@@ -85,16 +91,20 @@ instrucciones comprimidas enteras y FP, instrucciones ilegales y passthrough
 de instrucciones de 32 bits. `common/tb_rv32_instruction_decoder.sv` verifica
 la conexion entre fetch, C y el decodificador base.
 
-`common/tb_rv32_csr_file.sv` prueba lectura/escritura CSR, CSRRSI, los registros
-de solo lectura y direcciones no implementadas. `common/tb_rv32_fp_unit_model.sv`
-y `common/tb_rv32_atomic_alu.sv` contienen pruebas unitarias parciales de esas
-unidades. El test de nucleo `multiciclo/tb_rv32_multicycle_core.sv` requiere una
-imagen HEX de prueba `multiciclo/rv32_core_test.hex` desde la raiz del repositorio.
+`common/tb_rv32_csr_file.sv` verifica las seis operaciones CSR, la semantica de
+lectura/escritura, `fflags` sticky, CSR read-only y direccionamiento.
+`common/tb_rv32_fp_unit_model.sv` ejercita las familias F/D, conversiones,
+redondeos implementados, NaN boxing y casos comunes NV/DZ.
+`common/tb_rv32_atomic_alu.sv` cubre todas las operaciones AMO.W; el test
+integrado comprueba LR/SC exitoso y fallido. `multiciclo/tb_rv32_multicycle_core.sv`
+verifica conversiones S/D, FADD/FADD.D, FLW/FSW/FLD/FSD y propagacion de DZ a
+`fflags`, usando la imagen `multiciclo/rv32_core_test.hex` desde la raiz.
 
-Quedan pendientes la cobertura completa y conforme de F/D, A, CSR/Zicsr,
-excepciones/traps privilegiados, instrucciones no implementadas y pruebas
-diferenciales de ISA. Tampoco existen nucleos pipeline ni uniciclo. No considerar
-la implementacion compatible con RV32GC completo.
+Queda pendiente la conformidad completa de F/D (FMA fusionada, todos los modos
+de redondeo y excepciones IEEE-754), el entorno privilegiado y la cobertura de
+plataforma de CSR, coherencia/ordenamiento multiprocesador de A, excepciones y
+pruebas diferenciales de ISA. Tampoco existen nucleos pipeline ni uniciclo.
+No considerar la implementacion compatible con RV32GC completo.
 
 Referencias:
 

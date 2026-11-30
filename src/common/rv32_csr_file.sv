@@ -7,6 +7,8 @@ module rv32_csr_file (
     input  logic [31:0] instruction,
     input  logic [31:0] source_value,
     input  logic [63:0] retired_count,
+    input  logic [4:0]  fp_flags,
+    input  logic        fp_flags_write_enable,
     input  logic        write_enable,
     output logic [31:0] read_value,
     output logic        address_valid,
@@ -143,6 +145,8 @@ module rv32_csr_file (
                     default: begin end
                 endcase
             end
+            if (fp_flags_write_enable)
+                fcsr[4:0] <= fcsr[4:0] | fp_flags;
         end
     end
 
