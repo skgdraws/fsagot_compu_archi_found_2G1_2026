@@ -130,3 +130,19 @@ Referencias:
 - [Venus: simulador web](https://venus.cs61c.org/)
 - [RARS: repositorio y documentacion de instrucciones](https://github.com/TheThirdOne/rars)
 - [GNU objcopy: formato binario raw](https://sourceware.org/binutils/docs-2.40/binutils/objcopy.html)
+
+## Interfaz grafica
+
+Ejecuta `python src\tools\processor_gui.py` desde la raiz para abrir la interfaz
+Tkinter. Requiere Questa (`vlib`, `vlog` y `vsim` disponibles en `PATH`). La
+interfaz ejecuta uniciclo y multiciclo simultaneamente y permite observar ciclo,
+tiempo simulado, PC, instruccion activa, registros enteros/FP y los 256 bytes de
+memoria de datos configurados para la simulacion. Incluye avance de un ciclo,
+ejecucion a ritmo configurable y ejecucion continua, que se puede pausar
+manualmente. El tiempo mostrado es de 10 ns por ciclo del GUI.
+
+Los nucleos existentes no implementan un pipeline segmentado ni exponen
+deteccion de hazards: la vista indica su estado/instruccion actual y la opcion
+de pausa por hazard permanece deshabilitada. Pipeline y el cuarto modelo del
+selector tambien permanecen deshabilitados porque no hay implementaciones
+adicionales en el repositorio.
