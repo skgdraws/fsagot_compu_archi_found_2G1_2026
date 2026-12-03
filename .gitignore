@@ -1,0 +1,52 @@
+# QuestaSim / ModelSim
+work/
+transcript
+*.wlf
+wlft*
+*.vstf
+vsim.dbg
+*.cr.mti
+*.mpf
+*.ucdb
+covhtmlreport/
+qrun.out/
+modelsim.ini
+
+# Icarus Verilog / Verilator / GTKWave
+*.vvp
+*.vcd
+*.fst
+*.ghw
+obj_dir/
+
+# Quartus Prime (FPGA)
+db/
+incremental_db/
+output_files/
+simulation/
+*.qws
+*.rpt
+*.sof
+*.pof
+*.pin
+*.summary
+*.done
+
+# Python (src/tools)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Artefactos de compilación RISC-V (mantener .hex/.sv bajo src/)
+*.o
+*.elf
+*.bin
+
+# Sistema operativo / editores
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
