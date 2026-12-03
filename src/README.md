@@ -43,8 +43,9 @@ RISC-V (`clang`/`llvm-objcopy` o GNU cross tools), asi que no se ejecuto una
 comparacion externa diferencial. La simulacion local con Questa comprueba el
 testbench SystemVerilog, no la conformidad completa de RV32GC.
 
-**Estado: nucleos uniciclo y multiciclo experimentales con ejecucion parcial de
-RV32GC; no son implementaciones conformes.**
+**Estado: nucleos uniciclo, multiciclo y segmentados (forwarding y stalls)
+experimentales con ejecucion parcial de RV32GC; no son implementaciones
+conformes.**
 `common/rv32c_decompressor.sv` expande las instrucciones C base de RV32GC
 (incluidos FLD/FLW/FSD/FSW comprimidos) y marca codificaciones reservadas.
 `common/rv32_instruction_decoder.sv` conecta esa expansion al decodificador
@@ -53,7 +54,7 @@ las familias de instrucciones RV32F/D implementadas, AMO.W/LR.W/SC.W y las seis
 operaciones CSR register/immediate de Zicsr. Esto no sustituye pruebas de
 conformidad ni una comparacion diferencial.
 
-## Modulos comunes disponibles
+## Modulos comunes y nucleos disponibles
 
 - `common/rv32_register_file.sv`: 32 registros enteros, dos lecturas, una
   escritura y `x0` constante en cero.
@@ -90,37 +91,51 @@ conformidad ni una comparacion diferencial.
   ejecucion parcial de A, F/D y CSR; cada instruccion se completa en un ciclo
   de reloj. Comparte ALU, memorias, bancos, decodificador y modelos de extension.
   Los accesos de memoria son combinacionales y la FPU es solo para simulacion.
+- `segmentado/rv32_pipeline_fwd_core.sv`: nucleo segmentado de 5 etapas
+  (`IF`, `ID`, `EX`, `MEM`, `WB`) con unidad de adelantamiento (*forwarding*)
+  desde `EX/MEM` y `MEM/WB` hacia `EX`, deteccion de dependencias *load-use*
+  mediante *stall*, *flush* por saltos tomados y observabilidad de etapas,
+  riesgos y bloques activos.
+- `segmentado/rv32_pipeline_stall_core.sv`: variante segmentada de 5 etapas que
+  resuelve riesgos de datos deteniendo el flujo (*stalls* e insercion de
+  burbujas) sin rutas de *forwarding*, con observabilidad completa por etapa.
 
-`common/tb_rv32_common.sv` prueba los bancos, las cargas BIN/HEX, el fetch desde
-una direccion con desplazamiento de dos bytes y las escrituras de memoria.
-`common/tb_rv32_decoder_32.sv` prueba instrucciones enteras, FMA, LR.W y
-rechazo de codificaciones reservadas. `common/tb_rv32c_decompressor.sv` prueba
-instrucciones comprimidas enteras y FP, instrucciones ilegales y passthrough
-de instrucciones de 32 bits. `common/tb_rv32_instruction_decoder.sv` verifica
-la conexion entre fetch, C y el decodificador base.
+## Pruebas disponibles (`src/tb/`)
 
-`common/tb_rv32_csr_file.sv` verifica las seis operaciones CSR, la semantica de
-lectura/escritura, `fflags` sticky, CSR read-only y direccionamiento.
-`common/tb_rv32_fp_unit_model.sv` ejercita las familias F/D, conversiones,
-redondeos implementados, NaN boxing y casos comunes NV/DZ.
-`common/tb_rv32_atomic_alu.sv` cubre todas las operaciones AMO.W; el test
-integrado comprueba LR/SC exitoso y fallido. `multiciclo/tb_rv32_multicycle_core.sv`
-verifica conversiones S/D, FADD/FADD.D, FLW/FSW/FLD/FSD y propagacion de DZ a
-`fflags`, usando la imagen `multiciclo/rv32_core_test.hex` desde la raiz.
-`uniciclo/tb_rv32_single_cycle_core.sv` ejecuta la misma imagen, comprueba los
-resultados enteros/FP/CSR y atomicos, y verifica traps por instruccion ilegal y
-acceso desalineado; sus imagenes auxiliares estan en `uniciclo/`.
-`multiciclo/tb_rv32_multicycle_trap.sv` verifica el trap ECALL, lectura de
-`mcause`/`mepc`, restauracion mediante `MRET`, y traps por instruccion ilegal,
-acceso desalineado y acceso fuera de rango sin escritura parcial de memoria.
+- `tb/tb_rv32_common.sv`: prueba los bancos de registros, cargas BIN/HEX, fetch
+  desalineado de dos bytes y escrituras de memoria.
+- `tb/tb_rv32_decoder_32.sv`: prueba instrucciones enteras, FMA, LR.W y rechazo
+  de codificaciones reservadas.
+- `tb/tb_rv32c_decompressor.sv`: prueba instrucciones comprimidas enteras y FP,
+  instrucciones ilegales y passthrough de instrucciones de 32 bits.
+- `tb/tb_rv32_instruction_decoder.sv`: verifica la conexion entre fetch, C y el
+  decodificador base.
+- `tb/tb_rv32_csr_file.sv`: verifica las seis operaciones CSR, semantica de
+  lectura/escritura, `fflags` sticky, CSR read-only y direccionamiento.
+- `tb/tb_rv32_fp_unit_model.sv`: ejercita las familias F/D, conversiones,
+  redondeos implementados, NaN boxing y casos comunes NV/DZ.
+- `tb/tb_rv32_atomic_alu.sv`: cubre todas las operaciones AMO.W; el test
+  integrado comprueba LR/SC exitoso y fallido.
+- `tb/tb_rv32_multicycle_core.sv`: verifica conversiones S/D, FADD/FADD.D,
+  FLW/FSW/FLD/FSD y propagacion de DZ a `fflags` usando `src/tb/rv32_core_test.hex`.
+- `tb/tb_rv32_single_cycle_core.sv`: ejecuta `src/tb/rv32_core_test.hex`,
+  comprueba resultados enteros/FP/CSR y atomicos, y verifica traps por
+  instruccion ilegal, acceso desalineado y saltos usando las imagenes en `src/tb/`.
+- `tb/tb_rv32_multicycle_trap.sv`: verifica el trap ECALL, lectura de
+  `mcause`/`mepc`, restauracion mediante `MRET`, y traps por instruccion ilegal,
+  acceso desalineado y acceso fuera de rango sin escritura parcial de memoria.
+- `tb/tb_rv32_pipelined_core.sv`: compara ambos nucleos segmentados
+  (`rv32_pipeline_fwd_core` vs `rv32_pipeline_stall_core`) frente a
+  `src/tb/hazards_test.hex`, ejecuta la suite `src/tb/rv32_core_test.hex` y
+  valida traps precisos y saltos.
 
 Queda pendiente la conformidad completa de F/D (FMA fusionada, todos los modos
 de redondeo y excepciones IEEE-754), el entorno privilegiado, interrupciones y
 cobertura completa de CSR, coherencia/ordenamiento multiprocesador de A y pruebas
-diferenciales de ISA. El nucleo uniciclo usa
-memorias combinacionales, lo que no corresponde a bloques BRAM sincronicos de
-la mayoria de FPGA. Tampoco existe el nucleo pipeline. No considerar estas
-implementaciones compatibles con RV32GC completo.
+diferenciales de ISA. Los nucleos uniciclo y segmentados usan
+memorias combinacionales en lectura, lo que no corresponde directamente a bloques
+BRAM sincronicos de la mayoria de FPGA. No considerar estas implementaciones
+compatibles con RV32GC completo.
 
 Referencias:
 
@@ -135,14 +150,16 @@ Referencias:
 
 Ejecuta `python src\tools\processor_gui.py` desde la raiz para abrir la interfaz
 Tkinter. Requiere Questa (`vlib`, `vlog` y `vsim` disponibles en `PATH`). La
-interfaz ejecuta uniciclo y multiciclo simultaneamente y permite observar ciclo,
-tiempo simulado, PC, instruccion activa, registros enteros/FP y los 256 bytes de
-memoria de datos configurados para la simulacion. Incluye avance de un ciclo,
-ejecucion a ritmo configurable y ejecucion continua, que se puede pausar
-manualmente. El tiempo mostrado es de 10 ns por ciclo del GUI.
+interfaz permite seleccionar cualquiera de los cuatro modelos disponibles
+(`Uniciclo`, `Multiciclo`, `Pipeline (Forwarding)` y `Pipeline (Stalls)`) en
+cada uno de los dos paneles comparativos, asi como elegir la imagen `.hex` de
+`src/tb/` (por ejemplo `rv32_core_test.hex` o `hazards_test.hex`).
 
-Los nucleos existentes no implementan un pipeline segmentado ni exponen
-deteccion de hazards: la vista indica su estado/instruccion actual y la opcion
-de pausa por hazard permanece deshabilitada. Pipeline y el cuarto modelo del
-selector tambien permanecen deshabilitados porque no hay implementaciones
-adicionales en el repositorio.
+Permite observar ciclo, tiempo simulado (10 ns por ciclo), PC, instruccion activa,
+registros enteros/FP y los 256 bytes de memoria de datos. En los modelos
+segmentados, la pestana **Instruccion / pipeline** muestra el estado de las
+cinco etapas (`IF`, `ID`, `EX`, `MEM`, `WB`), detecta burbujas cuando
+`stage_valid` es `0`, visualiza las rutas de *forwarding* activas y los bloques
+funcionales en uso. Incluye avance de un ciclo, ejecucion a ritmo configurable,
+ejecucion continua y la opcion **Pausar ante hazard** para detener la simulacion
+automaticamente cuando se produce un *stall* o un *flush*.

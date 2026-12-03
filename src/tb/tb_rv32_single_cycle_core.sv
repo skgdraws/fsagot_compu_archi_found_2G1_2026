@@ -21,7 +21,7 @@ module tb_rv32_single_cycle_core;
     rv32_single_cycle_core #(
         .IMEM_BYTES(256),
         .DMEM_BYTES(256),
-        .IMEM_INIT_FILE("src/multiciclo/rv32_core_test.hex"),
+        .IMEM_INIT_FILE("src/tb/rv32_core_test.hex"),
         .IMEM_INIT_FORMAT("HEX")
     ) dut (
         .clk(clk),
@@ -36,7 +36,7 @@ module tb_rv32_single_cycle_core;
     rv32_single_cycle_core #(
         .IMEM_BYTES(32),
         .DMEM_BYTES(32),
-        .IMEM_INIT_FILE("src/uniciclo/illegal_instruction.hex"),
+        .IMEM_INIT_FILE("src/tb/illegal_instruction.hex"),
         .IMEM_INIT_FORMAT("HEX")
     ) illegal_core (
         .clk(clk),
@@ -51,7 +51,7 @@ module tb_rv32_single_cycle_core;
     rv32_single_cycle_core #(
         .IMEM_BYTES(32),
         .DMEM_BYTES(32),
-        .IMEM_INIT_FILE("src/uniciclo/misaligned_load.hex"),
+        .IMEM_INIT_FILE("src/tb/misaligned_load.hex"),
         .IMEM_INIT_FORMAT("HEX")
     ) misaligned_core (
         .clk(clk),
@@ -66,7 +66,7 @@ module tb_rv32_single_cycle_core;
     rv32_single_cycle_core #(
         .IMEM_BYTES(32),
         .DMEM_BYTES(32),
-        .IMEM_INIT_FILE("src/uniciclo/jump_instructions.hex"),
+        .IMEM_INIT_FILE("src/tb/jump_instructions.hex"),
         .IMEM_INIT_FORMAT("HEX")
     ) jump_core (
         .clk(clk),

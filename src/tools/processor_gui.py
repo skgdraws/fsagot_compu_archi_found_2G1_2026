@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import queue
 import shutil
 import threading
@@ -11,6 +12,9 @@ from tkinter import messagebox, scrolledtext, ttk
 
 from rv32_gui_sim import (
     CoreSnapshot,
+    IMAGE,
+    PIPELINE_MODELS,
+    ROOT,
     SimulationError,
     SimulationSnapshot,
     run_interactive_session,
@@ -20,17 +24,36 @@ from rv32_gui_sim import (
 MODEL_CHOICES = (
     ("uniciclo", "Uniciclo", True),
     ("multiciclo", "Multiciclo", True),
-    ("pipeline", "Pipeline (no implementado)", False),
-    ("modelo_4", "Modelo 4 (no definido)", False),
+    ("pipeline", "Pipeline (Forwarding)", True),
+    ("pipeline_stall", "Pipeline (Stalls)", True),
 )
 MODEL_LABELS = {choice[0]: choice[1] for choice in MODEL_CHOICES}
 EXECUTION_MODES = ("Paso a paso", "Ritmo configurable", "Ejecucion completa")
-IMAGE_LABEL = "src/tb/rv32_core_test.hex"
+FORWARD_LABELS = {
+    0: "Ninguno (00)",
+    1: "Desde EX/MEM (01)",
+    2: "Desde MEM/WB (10)",
+}
+
+
+def _available_images() -> list[str]:
+    tb_dir = ROOT / "src" / "tb"
+    images = sorted(path.name for path in tb_dir.glob("*.hex"))
+    if IMAGE.name not in images:
+        images.insert(0, IMAGE.name)
+    return images
 
 
 class ProcessorPanel:
-    def __init__(self, parent: ttk.Frame, title: str, initial_model: str) -> None:
+    def __init__(
+        self,
+        parent: ttk.Frame,
+        title: str,
+        initial_model: str,
+        on_model_change: callable,
+    ) -> None:
         self.frame = ttk.LabelFrame(parent, text=title, padding=10)
+        self.on_model_change = on_model_change
         self.model = tk.StringVar(value=initial_model)
         self.status = tk.StringVar(value="Esperando simulacion")
         self.summary = tk.StringVar(value="Ciclo: --    Tiempo simulado: -- ns")
@@ -39,6 +62,9 @@ class ProcessorPanel:
         self.stage = tk.StringVar(value="Estado: --")
         self.retired = tk.StringVar(value="Retiradas: --")
         self.trap = tk.StringVar(value="Trap: --")
+        self.image_info = tk.StringVar(
+            value=f"Imagen de instrucciones: src/tb/{IMAGE.name}"
+        )
 
         model_row = ttk.Frame(self.frame)
         model_row.grid(row=0, column=0, sticky="ew")
@@ -83,7 +109,7 @@ class ProcessorPanel:
             ).grid(row=row, column=0, sticky="w", pady=3)
         ttk.Label(
             state_tab,
-            text=f"Imagen de instrucciones: {IMAGE_LABEL}",
+            textvariable=self.image_info,
             font=("Consolas", 9),
             wraplength=410,
         ).grid(row=5, column=0, sticky="w", pady=(10, 0))
@@ -109,6 +135,7 @@ class ProcessorPanel:
 
     def _update_model_label(self) -> None:
         self.selected_label.set(MODEL_LABELS[self.model.get()])
+        self.on_model_change()
 
     def _update_wraplength(self, event: tk.Event) -> None:
         for child in self.tabs.winfo_children():
@@ -129,7 +156,9 @@ class ProcessorPanel:
         core: CoreSnapshot,
         model: str,
         slot: int,
+        image_name: str,
     ) -> None:
+        self.image_info.set(f"Imagen de instrucciones: src/tb/{image_name}")
         self.summary.set(
             f"Ciclo: {snapshot.cycle}    Tiempo simulado: {snapshot.time_ns} ns"
         )
@@ -172,26 +201,86 @@ class ProcessorPanel:
         ]
         self._replace_text(self.memory, "\n".join(memory_lines))
 
-        if model == "multiciclo":
+        if core.pipeline is not None:
+            pipe = core.pipeline
+            stages_data = (
+                ("IF", (pipe.stage_valid >> 0) & 1, pipe.if_pc, pipe.if_instr),
+                ("ID", (pipe.stage_valid >> 1) & 1, pipe.id_pc, pipe.id_instr),
+                ("EX", (pipe.stage_valid >> 2) & 1, pipe.ex_pc, pipe.ex_instr),
+                ("MEM", (pipe.stage_valid >> 3) & 1, pipe.mem_pc, pipe.mem_instr),
+                ("WB", (pipe.stage_valid >> 4) & 1, pipe.wb_pc, pipe.wb_instr),
+            )
+            stage_rows = [
+                "Etapa | Valida | PC         | Instruccion",
+                "------+--------+------------+------------------",
+            ]
+            for name, valid, pc_val, instr_val in stages_data:
+                if valid:
+                    pc_str = f"0x{pc_val:08X}"
+                    instr_str = f"0x{instr_val:08X}"
+                else:
+                    pc_str = "----      "
+                    instr_str = "(burbuja)"
+                stage_rows.append(
+                    f"{name:<5} | {'si' if valid else 'no':<6} | {pc_str} | {instr_str}"
+                )
+
+            active_blocks = [
+                label
+                for label, flag in (
+                    ("IMEM", pipe.active_imem),
+                    ("Decoder", pipe.active_decoder),
+                    ("RegFile", pipe.active_regfile),
+                    ("ALU", pipe.active_alu),
+                    ("FPU", pipe.active_fpu),
+                    ("DMEM", pipe.active_dmem),
+                )
+                if flag
+            ]
+            blocks_text = ", ".join(active_blocks) if active_blocks else "Ninguno"
+
+            fwd_text = ""
+            if model == "pipeline":
+                fwd_a = FORWARD_LABELS.get(pipe.forward_a, f"{pipe.forward_a:02b}")
+                fwd_b = FORWARD_LABELS.get(pipe.forward_b, f"{pipe.forward_b:02b}")
+                fwd_text = (
+                    f"Forwarding A (rs1): {fwd_a}\n"
+                    f"Forwarding B (rs2): {fwd_b}\n"
+                )
+            else:
+                fwd_text = "Forwarding: No disponible (resolucion por stalls)\n"
+
             detail = (
-                "Este modelo no usa pipeline segmentado; muestra su estado "
-                "multiciclo actual.\n"
+                f"Procesador {slot} - {MODEL_LABELS[model]}\n"
+                f"Imagen: src/tb/{image_name}\n\n"
+                + "\n".join(stage_rows)
+                + "\n\nControl de riesgos (Hazards):\n"
+                f"  Stall activo : {'SI' if pipe.stall_active else 'no'}\n"
+                f"  Flush activo : {'SI' if pipe.flush_active else 'no'}\n"
+                + fwd_text
+                + f"\nBloques activos en este ciclo:\n  {blocks_text}"
             )
         else:
-            detail = (
-                "Este nucleo completa cada instruccion en un ciclo; no tiene "
-                "etapas IF/ID/EX/MEM/WB simultaneas.\n"
+            if model == "multiciclo":
+                detail = (
+                    "Este modelo no usa pipeline segmentado; muestra su estado "
+                    "multiciclo actual.\n"
+                )
+            else:
+                detail = (
+                    "Este nucleo completa cada instruccion en un ciclo; no tiene "
+                    "etapas IF/ID/EX/MEM/WB simultaneas.\n"
+                )
+            detail += (
+                f"\nProcesador {slot}\n"
+                f"Imagen: src/tb/{image_name}\n"
+                f"Direccion de instruccion activa: 0x{core.instruction_pc:08X}\n"
+                f"Palabra decodificada: 0x{core.instruction:08X}\n"
+                f"Proxima instruccion en PC 0x{core.pc:08X}: "
+                f"0x{core.fetch_instruction:08X}\n"
+                f"Etapa/estado observable: {core.stage}\n"
+                "\nLa deteccion y pausa por hazards requiere un nucleo pipeline."
             )
-        detail += (
-            f"\nProcesador {slot}\n"
-            f"Imagen: {IMAGE_LABEL}\n"
-            f"Direccion de instruccion activa: 0x{core.instruction_pc:08X}\n"
-            f"Palabra decodificada: 0x{core.instruction:08X}\n"
-            f"Proxima instruccion en PC 0x{core.pc:08X}: "
-            f"0x{core.fetch_instruction:08X}\n"
-            f"Etapa/estado observable: {core.stage}\n"
-            "\nLa deteccion y pausa por hazards requiere un nucleo pipeline."
-        )
         self._replace_text(self.pipeline, detail)
 
 
@@ -278,20 +367,44 @@ class ProcessorGui:
             controls,
             text="Pausar ante hazard",
             variable=self.hazard_enabled,
-            state="disabled",
         )
         self.hazard_checkbox.grid(row=1, column=0, columnspan=2, sticky="w", pady=(7, 0))
-        ttk.Label(
+        self.hazard_info = tk.StringVar(value="")
+        self.hazard_label = ttk.Label(
             controls,
-            text="No disponible: los nucleos actuales no exponen deteccion de hazards.",
-            foreground="#8a3b12",
-        ).grid(row=1, column=2, columnspan=7, sticky="w", pady=(7, 0))
+            textvariable=self.hazard_info,
+            foreground="#2f5d3a",
+        )
+        self.hazard_label.grid(row=1, column=2, columnspan=4, sticky="w", pady=(7, 0))
+
+        ttk.Label(controls, text="Imagen (.hex):").grid(
+            row=1, column=6, sticky="e", padx=(8, 4), pady=(7, 0)
+        )
+        available_imgs = _available_images()
+        self.selected_image = tk.StringVar(value=IMAGE.name)
+        self.image_selector = ttk.Combobox(
+            controls,
+            textvariable=self.selected_image,
+            values=available_imgs,
+            state="readonly",
+            width=24,
+        )
+        self.image_selector.grid(
+            row=1, column=7, columnspan=2, sticky="ew", pady=(7, 0)
+        )
 
         panel_frame = ttk.Frame(container)
         panel_frame.pack(fill="both", expand=True)
         self.processors = (
-            ProcessorPanel(panel_frame, "Procesador 1", "uniciclo"),
-            ProcessorPanel(panel_frame, "Procesador 2", "multiciclo"),
+            ProcessorPanel(
+                panel_frame, "Procesador 1", "pipeline", self._update_hazard_controls
+            ),
+            ProcessorPanel(
+                panel_frame,
+                "Procesador 2",
+                "pipeline_stall",
+                self._update_hazard_controls,
+            ),
         )
         for index, panel in enumerate(self.processors):
             panel.frame.grid(
@@ -303,8 +416,27 @@ class ProcessorGui:
         panel_frame.columnconfigure(0, weight=1)
         panel_frame.columnconfigure(1, weight=1)
         panel_frame.rowconfigure(0, weight=1)
+        self._update_hazard_controls()
         self.root.after(100, self._drain_events)
         self._mode_changed()
+
+    def _update_hazard_controls(self) -> None:
+        has_pipeline = any(
+            panel.model.get() in PIPELINE_MODELS for panel in self.processors
+        )
+        if has_pipeline:
+            self.hazard_checkbox.configure(state="normal")
+            self.hazard_info.set(
+                "Detiene la ejecucion continua al detectar stall o flush."
+            )
+            self.hazard_label.configure(foreground="#2f5d3a")
+        else:
+            self.hazard_enabled.set(False)
+            self.hazard_checkbox.configure(state="disabled")
+            self.hazard_info.set(
+                "Selecciona un modelo pipeline para habilitar pausa por hazards."
+            )
+            self.hazard_label.configure(foreground="#8a3b12")
 
     def _mode_changed(self, _event: tk.Event | None = None) -> None:
         if _event is not None and _event.widget is not self.mode_selector:
@@ -358,6 +490,7 @@ class ProcessorGui:
             self.processors[0].model.get(),
             self.processors[1].model.get(),
         )
+        image_path = ROOT / "src" / "tb" / self.selected_image.get()
         self.events = queue.Queue()
         self.requests = queue.Queue()
         self.stop_event = threading.Event()
@@ -372,11 +505,12 @@ class ProcessorGui:
         self.run_button.configure(state="disabled")
         self.pause_button.configure(state="disabled")
         self.stop_button.configure(state="normal")
+        self.image_selector.configure(state="disabled")
         for panel in self.processors:
             panel.selector.configure(state="disabled")
         self.session_thread = threading.Thread(
             target=self._session_worker,
-            args=(model_keys, tools, self.requests, self.stop_event),
+            args=(model_keys, tools, self.requests, self.stop_event, image_path),
         )
         self.session_thread.start()
 
@@ -386,6 +520,7 @@ class ProcessorGui:
         tools: dict[str, str],
         requests: queue.Queue[int],
         stop_event: threading.Event,
+        image_path: Path,
     ) -> None:
         try:
             run_interactive_session(
@@ -394,6 +529,7 @@ class ProcessorGui:
                 requests,
                 stop_event,
                 lambda event, value: self.events.put((event, value)),
+                image_path=image_path,
             )
         except (OSError, SimulationError) as error:
             self.events.put(("error", str(error)))
@@ -472,12 +608,20 @@ class ProcessorGui:
             and all(core.halted for core in self.last_snapshot.cores)
         )
 
-    def _handle_snapshot(self, snapshot: SimulationSnapshot) -> None:
+    def _handle_snapshot(self, snapshot: SimulationSnapshot, is_initial: bool = False) -> None:
         self.last_snapshot = snapshot
+        image_name = self.selected_image.get()
+        hazard_panels: list[ProcessorPanel] = []
         for index, (panel, core) in enumerate(
             zip(self.processors, snapshot.cores), start=1
         ):
-            panel.update_snapshot(snapshot, core, panel.model.get(), index)
+            panel.update_snapshot(snapshot, core, panel.model.get(), index, image_name)
+            if (
+                core.pipeline is not None
+                and (core.pipeline.stall_active or core.pipeline.flush_active)
+            ):
+                hazard_panels.append(panel)
+
         self.pending_step = False
         if self._both_halted():
             self.running = False
@@ -486,6 +630,16 @@ class ProcessorGui:
                 self.after_id = None
             self.run_button.configure(state="disabled")
             self.pause_button.configure(state="disabled")
+        elif (
+            not is_initial
+            and self.running
+            and self.hazard_enabled.get()
+            and hazard_panels
+        ):
+            self.pause()
+            for panel in hazard_panels:
+                if not panel.status.get().startswith("Procesador detenido"):
+                    panel.status.set("Pausado por hazard")
         elif self.running:
             self._schedule_step()
 
@@ -503,7 +657,7 @@ class ProcessorGui:
                 self.session_ready = True
                 self.step_button.configure(state="normal")
                 self.stop_button.configure(state="normal")
-                self._handle_snapshot(value)
+                self._handle_snapshot(value, is_initial=(event == "ready"))
                 if event == "ready" and self.mode.get() != EXECUTION_MODES[0]:
                     self.run()
             elif event == "error":
@@ -522,6 +676,7 @@ class ProcessorGui:
                 self.run_button.configure(state="disabled")
                 self.pause_button.configure(state="disabled")
                 self.stop_button.configure(state="disabled")
+                self.image_selector.configure(state="readonly")
                 for panel in self.processors:
                     panel.selector.configure(state="normal")
                     if not panel.status.get().startswith("Error:"):
