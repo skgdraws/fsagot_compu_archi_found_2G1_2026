@@ -8,8 +8,10 @@ from pathlib import Path
 import sys
 
 
-def read_hex(path: Path) -> bytes:
+def read_hex(path: Path, max_bytes: int | None = None) -> bytes:
     """Read one hexadecimal byte per token, allowing comments and addresses."""
+    if max_bytes is not None and max_bytes < 0:
+        raise ValueError("max_bytes must be non-negative")
     data = bytearray()
     address = 0
 
@@ -21,6 +23,10 @@ def read_hex(path: Path) -> bytes:
                     address = int(token[1:], 16)
                 except ValueError as error:
                     raise ValueError(f"{path}:{line_number}: invalid address {token!r}") from error
+                if max_bytes is not None and address > max_bytes:
+                    raise ValueError(
+                        f"{path}:{line_number}: address exceeds {max_bytes} bytes"
+                    )
                 if address < len(data):
                     raise ValueError(f"{path}:{line_number}: address overlaps prior data")
                 data.extend(b"\x00" * (address - len(data)))
@@ -34,6 +40,10 @@ def read_hex(path: Path) -> bytes:
                 value = int(token, 16)
             except ValueError as error:
                 raise ValueError(f"{path}:{line_number}: invalid byte {token!r}") from error
+            if max_bytes is not None and address >= max_bytes:
+                raise ValueError(
+                    f"{path}:{line_number}: image exceeds {max_bytes} bytes"
+                )
             if address < len(data):
                 data[address] = value
             else:

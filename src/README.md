@@ -43,8 +43,9 @@ RISC-V (`clang`/`llvm-objcopy` o GNU cross tools), asi que no se ejecuto una
 comparacion externa diferencial. La simulacion local con Questa comprueba el
 testbench SystemVerilog, no la conformidad completa de RV32GC.
 
-**Estado: nucleos uniciclo y multiciclo experimentales con ejecucion parcial de
-RV32GC; no son implementaciones conformes.**
+**Estado: nucleos uniciclo, multiciclo y dos variantes segmentadas
+experimentales con ejecucion parcial de RV32GC; no son implementaciones
+conformes.**
 `common/rv32c_decompressor.sv` expande las instrucciones C base de RV32GC
 (incluidos FLD/FLW/FSD/FSW comprimidos) y marca codificaciones reservadas.
 `common/rv32_instruction_decoder.sv` conecta esa expansion al decodificador
@@ -84,6 +85,12 @@ conformidad ni una comparacion diferencial.
   tienen coherencia multiprocesador; traps sincronos de excepcion y `MRET` se
   soportan de forma parcial. El subconjunto FP y el entorno privilegiado siguen
   incompletos.
+- `segmentado/rv32_pipeline_stall_core.sv`: nucleo segmentado IF/ID/EX/MEM/WB
+  que resuelve dependencias de datos deteniendo el pipeline. Expone PCs e
+  instrucciones de las cinco etapas, validez, stall y flush.
+- `segmentado/rv32_pipeline_fwd_core.sv`: variante segmentada con forwarding y
+  stall para resultados tardios; expone las mismas etapas, hazards, flush y
+  selectores de forwarding.
 - `uniciclo/rv32_single_cycle_control.sv`: unidad de control combinacional para
   seleccion de operandos, flujo de PC, accesos a memoria y clases de operacion.
 - `uniciclo/rv32_single_cycle_core.sv`: datapath combinacional RV32I/M/C con
@@ -113,14 +120,16 @@ acceso desalineado; sus imagenes auxiliares estan en `uniciclo/`.
 `multiciclo/tb_rv32_multicycle_trap.sv` verifica el trap ECALL, lectura de
 `mcause`/`mepc`, restauracion mediante `MRET`, y traps por instruccion ilegal,
 acceso desalineado y acceso fuera de rango sin escritura parcial de memoria.
+`tb/tb_rv32_pipelined_core.sv` compara stalls y forwarding con
+`hazards_test.hex`, y verifica resultados RV32GC, traps y saltos.
 
 Queda pendiente la conformidad completa de F/D (FMA fusionada, todos los modos
 de redondeo y excepciones IEEE-754), el entorno privilegiado, interrupciones y
 cobertura completa de CSR, coherencia/ordenamiento multiprocesador de A y pruebas
 diferenciales de ISA. El nucleo uniciclo usa
 memorias combinacionales, lo que no corresponde a bloques BRAM sincronicos de
-la mayoria de FPGA. Tampoco existe el nucleo pipeline. No considerar estas
-implementaciones compatibles con RV32GC completo.
+la mayoria de FPGA. Las variantes segmentadas y los otros nucleos no deben
+considerarse compatibles con RV32GC completo.
 
 Referencias:
 
@@ -134,15 +143,27 @@ Referencias:
 ## Interfaz grafica
 
 Ejecuta `python src\tools\processor_gui.py` desde la raiz para abrir la interfaz
-Tkinter. Requiere Questa (`vlib`, `vlog` y `vsim` disponibles en `PATH`). La
-interfaz ejecuta uniciclo y multiciclo simultaneamente y permite observar ciclo,
-tiempo simulado, PC, instruccion activa, registros enteros/FP y los 256 bytes de
-memoria de datos configurados para la simulacion. Incluye avance de un ciclo,
-ejecucion a ritmo configurable y ejecucion continua, que se puede pausar
-manualmente. El tiempo mostrado es de 10 ns por ciclo del GUI.
+Tkinter. Requiere Questa (`vlib`, `vlog` y `vsim` disponibles en `PATH`). Cada
+panel puede ejecutar uniciclo, multiciclo, pipeline con stalls o pipeline con
+forwarding. Se observan ciclo, tiempo simulado, PC, registros enteros/FP y los
+256 bytes de memoria de datos. Para los dos pipelines, la pestana correspondiente
+muestra en su estado del pipeline una fila para IF, ID, EX, MEM y WB, con validez,
+PC e instruccion; tambien se muestran stall, hazards, flush y forwarding. Las
+etapas se presentan como estado, no como metricas numericas.
 
-Los nucleos existentes no implementan un pipeline segmentado ni exponen
-deteccion de hazards: la vista indica su estado/instruccion actual y la opcion
-de pausa por hazard permanece deshabilitada. Pipeline y el cuarto modelo del
-selector tambien permanecen deshabilitados porque no hay implementaciones
-adicionales en el repositorio.
+Los modos disponibles son paso a paso, ritmo configurable y ejecucion continua
+con pausa manual. En los pipelines, "Pausar ante hazard" detiene la ejecucion
+continua en cada nuevo evento de hazard de datos; se puede reanudar con
+"Ejecutar / continuar". Se puede elegir entre `rv32_core_test.hex` y
+`hazards_test.hex` para cargar la suite general o provocar riesgos de datos.
+Tambien se puede cargar un programa compilado externamente desde un archivo
+`.bin` raw o un `.hex` de bytes (un byte hexadecimal por token), de hasta 64 KiB.
+Para probar C con Godbolt, usa Clang RISC-V con `-march=rv32gc -mabi=ilp32d
+-ffreestanding -nostdlib`; Godbolt muestra ensamblador, que debe ensamblarse y
+enlazarse en la direccion 0 antes de extraer `.text` a BIN. Conviene terminar
+`_start` con `ebreak`. La GUI no carga ELF, no inicializa `.data`/`.bss` ni libc,
+y no envia el codigo fuente a servicios externos. El tiempo simulado avanza 10 ns
+por ciclo del GUI. La pestaña de ejecución compara ciclos, instrucciones
+retiradas, IPC, CPI y tiempos simulado y real de ambos procesadores. La pestaña
+Historial conserva las diez ejecuciones más recientes (dos filas por ejecución,
+hasta 20 resultados) mientras la interfaz permanece abierta.
