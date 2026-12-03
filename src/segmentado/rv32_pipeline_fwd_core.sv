@@ -37,7 +37,6 @@ module rv32_pipeline_fwd_core #(
     output logic        active_dmem
 );
 
-    // Registro entre Fetch (IF) y Decode (ID)
     typedef struct packed {
         logic        valid;
         logic [31:0] pc;
@@ -48,7 +47,6 @@ module rv32_pipeline_fwd_core #(
         logic        illegal;
     } if_id_reg_t;
 
-    // Registro entre Decode (ID) y Execute (EX)
     typedef struct packed {
         logic        valid;
         logic [31:0] pc;
@@ -73,9 +71,9 @@ module rv32_pipeline_fwd_core #(
         logic        writes_fp_rd;
         logic        reads_mem;
         logic        writes_mem;
+        logic        illegal;
     } id_ex_reg_t;
 
-    // Registro entre Execute (EX) y Memory (MEM)
     typedef struct packed {
         logic        valid;
         logic [31:0] pc;
@@ -83,6 +81,7 @@ module rv32_pipeline_fwd_core #(
         logic [2:0]  instr_class;
         logic [6:0]  opcode;
         logic [2:0]  funct3;
+        logic [4:0]  funct5;
         logic [4:0]  rd;
         logic [31:0] alu_result;
         logic [31:0] write_data;
@@ -94,7 +93,6 @@ module rv32_pipeline_fwd_core #(
         logic        writes_mem;
     } ex_mem_reg_t;
 
-    // Registro entre Memory (MEM) y Writeback (WB)
     typedef struct packed {
         logic        valid;
         logic [31:0] pc;
@@ -108,13 +106,12 @@ module rv32_pipeline_fwd_core #(
         logic        writes_fp_rd;
     } mem_wb_reg_t;
 
-    // Registros de segmentacion
     if_id_reg_t  if_id;
     id_ex_reg_t  id_ex;
     ex_mem_reg_t ex_mem;
     mem_wb_reg_t mem_wb;
 
-    // Señales de Fetch y Pre-decodificacion (RV32C de 2 o 4 bytes)
+    // Señales de Fetch y Pre-decodificacion
     logic [31:0] pc;
     logic [31:0] instruction_word;
     logic [31:0] if_decoded_instruction;
@@ -155,6 +152,12 @@ module rv32_pipeline_fwd_core #(
     logic        csr_address_valid, csr_write_requested, csr_write_illegal;
     logic [2:0]  csr_frm;
 
+    // Unidad Atomica (en etapa MEM) y reserva LR/SC
+    logic [31:0] amo_result;
+    logic        amo_supported;
+    logic        reservation_valid;
+    logic [31:0] reservation_address;
+
     // Memoria de datos en MEM
     logic [63:0] data_read;
     logic        data_write_enable;
@@ -162,12 +165,20 @@ module rv32_pipeline_fwd_core #(
     logic [63:0] data_write;
     logic [31:0] formatted_load;
 
+    // Deteccion de desalineacion en EX
+    logic [3:0]  ex_access_bytes;
+    logic        ex_misaligned_access;
+    logic        ex_is_mem_op;
+
     // Control de riesgos
     logic        load_use_stall;
+    logic        csr_fp_hazard;
     logic        ex_branch_taken;
     logic        ex_jump_taken;
     logic [31:0] ex_target_pc;
     logic        pipeline_flush;
+    logic        ex_csr_illegal, ex_fp_illegal, ex_ecall;
+    logic        ex_is_ebreak, ebreak_wait, ex_trap_now;
 
     assign pc_debug = pc;
 
@@ -281,12 +292,12 @@ module rv32_pipeline_fwd_core #(
         .retired_count(retired_count),
         .fp_flags(mem_wb.fp_flags),
         .fp_flags_write_enable(mem_wb.valid && (mem_wb.instr_class == 3'd4)),
-        .write_enable(id_ex.valid && (id_ex.opcode == 7'b1110011) && (id_ex.funct3 != 3'b000) && csr_write_requested),
+        .write_enable(id_ex.valid && !halted && !ex_is_ebreak && (id_ex.opcode == 7'b1110011) && (id_ex.funct3 != 3'b000) && csr_write_requested),
         .trap_enter(1'b0),
         .trap_pc(id_ex.pc),
         .trap_cause(32'b0),
         .trap_value(32'b0),
-        .machine_return(id_ex.valid && (id_ex.instr == 32'h3020_0073)),
+        .machine_return(id_ex.valid && !halted && !ex_is_ebreak && (id_ex.instr == 32'h3020_0073)),
         .read_value(csr_read_value),
         .trap_vector(csr_trap_vector),
         .exception_pc(csr_exception_pc),
@@ -296,14 +307,43 @@ module rv32_pipeline_fwd_core #(
         .frm(csr_frm)
     );
 
+    rv32_atomic_alu atomic_unit (
+        .funct5(ex_mem.funct5),
+        .memory_value(data_read[31:0]),
+        .source_value(ex_mem.write_data),
+        .result(amo_result),
+        .supported(amo_supported)
+    );
+
     // -------------------------------------------------------------------------
-    // Unidad de Deteccion de Riesgos Load-Use (1 ciclo de burbuja)
+    // Unidad de Deteccion de Riesgos Load-Use y CSR-FP
     // -------------------------------------------------------------------------
     logic id_uses_rs1, id_uses_rs2, id_uses_fp_rs1, id_uses_fp_rs2, id_uses_fp_rs3;
+    logic id_fp_reads_int_rs1;
+    logic ex_produces_late_result;
 
     always_comb begin
-        id_uses_fp_rs1 = (id_instruction_class == 3'd4) && (id_opcode != 7'b0000111) && (id_opcode != 7'b0100111);
-        id_uses_fp_rs2 = (id_instruction_class == 3'd4) && (id_opcode != 7'b0000111);
+        id_fp_reads_int_rs1 = (id_opcode == 7'b1010011) &&
+                              ((id_funct7 == 7'b1101000) || (id_funct7 == 7'b1101001) || // FCVT.S/D.W[U]
+                               (id_funct7 == 7'b1111000) || (id_funct7 == 7'b1111001));  // FMV.W/D.X
+
+        id_uses_fp_rs1 = (id_instruction_class == 3'd4) &&
+                         (id_opcode != 7'b0000111) && (id_opcode != 7'b0100111) &&
+                         !id_fp_reads_int_rs1;
+
+        id_uses_fp_rs2 = (id_instruction_class == 3'd4) &&
+                         ((id_opcode == 7'b0100111) || // FSW/FSD
+                          (id_opcode == 7'b1000011) || (id_opcode == 7'b1000111) ||
+                          (id_opcode == 7'b1001011) || (id_opcode == 7'b1001111) ||
+                          ((id_opcode == 7'b1010011) &&
+                           ((id_funct7[6:1] == 6'b000000) || // FADD
+                            (id_funct7[6:1] == 6'b000010) || // FSUB
+                            (id_funct7[6:1] == 6'b000100) || // FMUL
+                            (id_funct7[6:1] == 6'b000110) || // FDIV
+                            (id_funct7[6:1] == 6'b001000) || // FSGNJ*
+                            (id_funct7[6:1] == 6'b001010) || // FMIN/FMAX
+                            (id_funct7[6:1] == 6'b101000)))); // FLE/FLT/FEQ
+
         id_uses_fp_rs3 = (id_instruction_class == 3'd4) &&
                          ((id_opcode == 7'b1000011) || (id_opcode == 7'b1000111) ||
                           (id_opcode == 7'b1001011) || (id_opcode == 7'b1001111));
@@ -311,7 +351,9 @@ module rv32_pipeline_fwd_core #(
         id_uses_rs1 = !id_uses_fp_rs1 &&
                       (id_opcode != 7'b0110111) && // LUI
                       (id_opcode != 7'b0010111) && // AUIPC
-                      (id_opcode != 7'b1101111);   // JAL
+                      (id_opcode != 7'b1101111) && // JAL
+                      (id_opcode != 7'b0001111) && // FENCE / FENCE.I
+                      !((id_opcode == 7'b1110011) && ((id_funct3 == 3'b000) || id_funct3[2])); // ECALL/EBREAK/MRET/CSRR*I
 
         id_uses_rs2 = !id_uses_fp_rs2 &&
                       ((id_opcode == 7'b0110011) || // R-type
@@ -319,17 +361,23 @@ module rv32_pipeline_fwd_core #(
                        (id_opcode == 7'b1100011) || // Branch
                        (id_instruction_class == 3'd5)); // Atomic
 
-        // Stall unicamente si la instruccion en EX lee de memoria (Load-Use Hazard)
-        load_use_stall = if_id.valid && id_ex.valid && id_ex.reads_mem && (
+        ex_produces_late_result = id_ex.reads_mem || (id_ex.instr_class == 3'd5);
+
+        csr_fp_hazard = if_id.valid && (id_opcode == 7'b1110011) && (id_funct3 != 3'b000) &&
+                        ((id_ex.valid && (id_ex.instr_class == 3'd4)) ||
+                         (ex_mem.valid && (ex_mem.instr_class == 3'd4)) ||
+                         (mem_wb.valid && (mem_wb.instr_class == 3'd4)));
+
+        load_use_stall = (if_id.valid && id_ex.valid && ex_produces_late_result && (
             (id_ex.writes_int_rd && (id_ex.rd != 5'd0) &&
              ((id_uses_rs1 && (id_ex.rd == id_rs1)) || (id_uses_rs2 && (id_ex.rd == id_rs2)))) ||
             (id_ex.writes_fp_rd &&
              ((id_uses_fp_rs1 && (id_ex.rd == id_rs1)) ||
               (id_uses_fp_rs2 && (id_ex.rd == id_rs2)) ||
               (id_uses_fp_rs3 && (id_ex.rd == id_rs3))))
-        );
+        )) || csr_fp_hazard;
 
-        // Bypass interno WB -> ID (cuando WB escribe en el mismo ciclo que ID lee)
+        // Bypass interno WB -> ID
         id_reg_a_bypassed = (mem_wb.valid && mem_wb.writes_int_rd && (mem_wb.rd != 5'd0) && (mem_wb.rd == id_rs1))
                           ? mem_wb.wb_data : register_data_a;
         id_reg_b_bypassed = (mem_wb.valid && mem_wb.writes_int_rd && (mem_wb.rd != 5'd0) && (mem_wb.rd == id_rs2))
@@ -344,24 +392,21 @@ module rv32_pipeline_fwd_core #(
     end
 
     // -------------------------------------------------------------------------
-    // Unidad de Adelantamiento (Forwarding Unit: 00=ID/EX, 10=EX/MEM, 01=MEM/WB)
+    // Unidad de Adelantamiento (Forwarding Unit)
     // -------------------------------------------------------------------------
     always_comb begin
-        // Adelantamiento de enteros (rs1)
         forward_a = 2'b00;
         if (ex_mem.valid && ex_mem.writes_int_rd && (ex_mem.rd != 5'd0) && (ex_mem.rd == id_ex.rs1))
             forward_a = 2'b10;
         else if (mem_wb.valid && mem_wb.writes_int_rd && (mem_wb.rd != 5'd0) && (mem_wb.rd == id_ex.rs1))
             forward_a = 2'b01;
 
-        // Adelantamiento de enteros (rs2)
         forward_b = 2'b00;
         if (ex_mem.valid && ex_mem.writes_int_rd && (ex_mem.rd != 5'd0) && (ex_mem.rd == id_ex.rs2))
             forward_b = 2'b10;
         else if (mem_wb.valid && mem_wb.writes_int_rd && (mem_wb.rd != 5'd0) && (mem_wb.rd == id_ex.rs2))
             forward_b = 2'b01;
 
-        // Multiplexores de operandos enteros adelantados
         case (forward_a)
             2'b10:   fwd_reg_a = ex_mem.alu_result;
             2'b01:   fwd_reg_a = mem_wb.wb_data;
@@ -374,7 +419,6 @@ module rv32_pipeline_fwd_core #(
             default: fwd_reg_b = id_ex.reg_b;
         endcase
 
-        // Adelantamiento de punto flotante (frs1, frs2, frs3)
         fp_forward_a = 2'b00;
         if (ex_mem.valid && ex_mem.writes_fp_rd && (ex_mem.rd == id_ex.rs1))
             fp_forward_a = 2'b10;
@@ -413,8 +457,12 @@ module rv32_pipeline_fwd_core #(
     end
 
     // -------------------------------------------------------------------------
-    // Logica combinacional de EX y MEM usando operandos adelantados
+    // Logica combinacional de EX y MEM
     // -------------------------------------------------------------------------
+    logic [2:0] ex_funct3, mem_funct3;
+    assign ex_funct3  = id_ex.funct3;
+    assign mem_funct3 = ex_mem.funct3;
+
     always_comb begin
         alu_a = (id_ex.opcode == 7'b0010111) ? id_ex.pc : fwd_reg_a;
         alu_b = fwd_reg_b;
@@ -427,9 +475,32 @@ module rv32_pipeline_fwd_core #(
             (id_ex.opcode == 7'b0010111))
             alu_b = id_ex.immediate;
 
+        // Verificacion de alineacion en EX
+        ex_is_mem_op = (id_ex.opcode == 7'b0000011) || (id_ex.opcode == 7'b0100011) ||
+                       (id_ex.opcode == 7'b0000111) || (id_ex.opcode == 7'b0100111);
+        ex_access_bytes = 4'd1;
+        case (ex_funct3)
+            3'b001, 3'b101: ex_access_bytes = 4'd2;
+            3'b010: ex_access_bytes = 4'd4;
+            3'b011: ex_access_bytes = 4'd8;
+            default: ex_access_bytes = 4'd1;
+        endcase
+
+        ex_misaligned_access = 1'b0;
+        if (ex_is_mem_op) begin
+            case (ex_access_bytes)
+                4'd2: ex_misaligned_access = alu_result[0];
+                4'd4: ex_misaligned_access = |alu_result[1:0];
+                4'd8: ex_misaligned_access = |alu_result[2:0];
+                default: ex_misaligned_access = 1'b0;
+            endcase
+        end else if (id_ex.instr_class == 3'd5) begin
+            ex_misaligned_access = |fwd_reg_a[1:0];
+        end
+
         ex_branch_taken = 1'b0;
-        if (id_ex.valid && (id_ex.opcode == 7'b1100011)) begin
-            case (id_ex.funct3)
+        if (id_ex.valid && !id_ex.illegal && (id_ex.opcode == 7'b1100011)) begin
+            case (ex_funct3)
                 3'b000: ex_branch_taken = (fwd_reg_a == fwd_reg_b);
                 3'b001: ex_branch_taken = (fwd_reg_a != fwd_reg_b);
                 3'b100: ex_branch_taken = ($signed(fwd_reg_a) < $signed(fwd_reg_b));
@@ -440,7 +511,7 @@ module rv32_pipeline_fwd_core #(
             endcase
         end
 
-        ex_jump_taken = id_ex.valid && (
+        ex_jump_taken = id_ex.valid && !id_ex.illegal && (
             (id_ex.opcode == 7'b1101111) ||
             (id_ex.opcode == 7'b1100111) ||
             (id_ex.instr == 32'h3020_0073)
@@ -454,26 +525,51 @@ module rv32_pipeline_fwd_core #(
 
         pipeline_flush = ex_branch_taken || ex_jump_taken;
 
-        data_write_enable = ex_mem.valid && ex_mem.writes_mem && !halted;
+        ex_csr_illegal = (id_ex.opcode == 7'b1110011) && (ex_funct3 != 3'b000) &&
+                         (!csr_address_valid || csr_write_illegal);
+        ex_fp_illegal  = (id_ex.instr_class == 3'd4) && !id_ex.reads_mem && !id_ex.writes_mem && !fp_model_valid;
+        ex_ecall       = (id_ex.instr == 32'h0000_0073);
+
+        ex_is_ebreak = id_ex.valid && (id_ex.illegal || ex_misaligned_access ||
+                                       ex_csr_illegal || ex_fp_illegal || ex_ecall ||
+                                       (id_ex.instr == 32'h0010_0073));
+        ebreak_wait  = ex_is_ebreak && (ex_mem.valid || mem_wb.valid);
+        ex_trap_now  = ex_is_ebreak && !ebreak_wait;
+
+        // Control de Memoria en etapa MEM (incluye escrituras atomicas AMO y SC.W)
+        data_write_enable = 1'b0;
         data_write_strobe = 8'b0;
         data_write = {32'b0, ex_mem.write_data};
 
-        if (ex_mem.writes_mem) begin
-            if ((ex_mem.instr_class == 3'd4) && (ex_mem.opcode == 7'b0100111)) begin
-                data_write = ex_mem.fp_result;
-                data_write_strobe = (ex_mem.funct3 == 3'b010) ? 8'b0000_1111 : 8'b1111_1111;
-            end else begin
-                case (ex_mem.funct3)
-                    3'b000: data_write_strobe = 8'b0000_0001;
-                    3'b001: data_write_strobe = 8'b0000_0011;
-                    3'b010: data_write_strobe = 8'b0000_1111;
-                    default: data_write_strobe = 8'b0;
-                endcase
+        if (ex_mem.valid && !halted) begin
+            if (ex_mem.instr_class == 3'd5) begin
+                if (ex_mem.funct5 == 5'b00011) begin
+                    data_write_enable = reservation_valid && (reservation_address == ex_mem.alu_result);
+                    data_write_strobe = 8'b0000_1111;
+                    data_write        = {32'b0, ex_mem.write_data};
+                end else if (ex_mem.funct5 != 5'b00010) begin
+                    data_write_enable = amo_supported;
+                    data_write_strobe = 8'b0000_1111;
+                    data_write        = {32'b0, amo_result};
+                end
+            end else if (ex_mem.writes_mem) begin
+                data_write_enable = 1'b1;
+                if ((ex_mem.instr_class == 3'd4) && (ex_mem.opcode == 7'b0100111)) begin
+                    data_write = ex_mem.fp_result;
+                    data_write_strobe = (mem_funct3 == 3'b010) ? 8'b0000_1111 : 8'b1111_1111;
+                end else begin
+                    case (mem_funct3)
+                        3'b000: data_write_strobe = 8'b0000_0001;
+                        3'b001: data_write_strobe = 8'b0000_0011;
+                        3'b010: data_write_strobe = 8'b0000_1111;
+                        default: data_write_strobe = 8'b0;
+                    endcase
+                end
             end
         end
 
         formatted_load = 32'b0;
-        case (ex_mem.funct3)
+        case (mem_funct3)
             3'b000: formatted_load = {{24{data_read[7]}}, data_read[7:0]};
             3'b001: formatted_load = {{16{data_read[15]}}, data_read[15:0]};
             3'b010: formatted_load = data_read[31:0];
@@ -488,15 +584,17 @@ module rv32_pipeline_fwd_core #(
     // -------------------------------------------------------------------------
     always_ff @(posedge clk) begin
         if (reset) begin
-            pc            <= RESET_PC;
-            if_id         <= '0;
-            id_ex         <= '0;
-            ex_mem        <= '0;
-            mem_wb        <= '0;
-            halted        <= 1'b0;
-            trap          <= 1'b0;
-            trap_pc       <= 32'b0;
-            retired_count <= 64'b0;
+            pc                  <= RESET_PC;
+            if_id               <= '0;
+            id_ex               <= '0;
+            ex_mem              <= '0;
+            mem_wb              <= '0;
+            reservation_valid   <= 1'b0;
+            reservation_address <= 32'b0;
+            halted              <= 1'b0;
+            trap                <= 1'b0;
+            trap_pc             <= 32'b0;
+            retired_count       <= 64'b0;
         end else if (!halted) begin
             // WB
             if (mem_wb.valid) begin
@@ -513,22 +611,39 @@ module rv32_pipeline_fwd_core #(
             mem_wb.writes_int_rd <= ex_mem.writes_int_rd;
             mem_wb.writes_fp_rd  <= ex_mem.writes_fp_rd;
 
-            if (ex_mem.reads_mem) begin
+            if (ex_mem.valid && (ex_mem.instr_class == 3'd5)) begin
+                if (ex_mem.funct5 == 5'b00010) begin
+                    reservation_valid   <= 1'b1;
+                    reservation_address <= ex_mem.alu_result;
+                    mem_wb.wb_data      <= data_read[31:0];
+                end else if (ex_mem.funct5 == 5'b00011) begin
+                    mem_wb.wb_data      <= (reservation_valid && (reservation_address == ex_mem.alu_result)) ? 32'd0 : 32'd1;
+                    reservation_valid   <= 1'b0;
+                end else begin
+                    mem_wb.wb_data      <= data_read[31:0];
+                    reservation_valid   <= 1'b0;
+                end
+                mem_wb.fp_wb_data <= ex_mem.fp_result;
+            end else if (ex_mem.reads_mem) begin
                 mem_wb.wb_data <= formatted_load;
-                if ((ex_mem.instr_class == 3'd4) && (ex_mem.funct3 == 3'b010))
+                if ((ex_mem.instr_class == 3'd4) && (mem_funct3 == 3'b010))
                     mem_wb.fp_wb_data <= {32'hFFFF_FFFF, data_read[31:0]};
                 else
                     mem_wb.fp_wb_data <= data_read;
             end else begin
                 mem_wb.wb_data    <= ex_mem.alu_result;
                 mem_wb.fp_wb_data <= ex_mem.fp_result;
+                if (ex_mem.valid && ex_mem.writes_mem)
+                    reservation_valid <= 1'b0;
             end
 
             // EX -> EX/MEM
-            if (id_ex.valid && (id_ex.instr == 32'h0010_0073)) begin
+            if (ex_trap_now) begin
                 halted  <= 1'b1;
                 trap    <= 1'b1;
                 trap_pc <= id_ex.pc;
+                ex_mem  <= '0;
+            end else if (ebreak_wait) begin
                 ex_mem  <= '0;
             end else begin
                 ex_mem.valid         <= id_ex.valid;
@@ -537,19 +652,22 @@ module rv32_pipeline_fwd_core #(
                 ex_mem.instr_class   <= id_ex.instr_class;
                 ex_mem.opcode        <= id_ex.opcode;
                 ex_mem.funct3        <= id_ex.funct3;
+                ex_mem.funct5        <= id_ex.funct7[6:2];
                 ex_mem.rd            <= id_ex.rd;
-                ex_mem.write_data    <= fwd_reg_b; // Store usa dato adelantado
+                ex_mem.write_data    <= fwd_reg_b;
                 ex_mem.fp_flags      <= fp_exception_flags;
                 ex_mem.writes_int_rd <= id_ex.writes_int_rd;
                 ex_mem.writes_fp_rd  <= id_ex.writes_fp_rd;
                 ex_mem.reads_mem     <= id_ex.reads_mem;
                 ex_mem.writes_mem    <= id_ex.writes_mem;
 
-                if ((id_ex.opcode == 7'b1101111) || (id_ex.opcode == 7'b1100111))
+                if (id_ex.instr_class == 3'd5)
+                    ex_mem.alu_result <= fwd_reg_a;
+                else if ((id_ex.opcode == 7'b1101111) || (id_ex.opcode == 7'b1100111))
                     ex_mem.alu_result <= id_ex.next_pc;
                 else if (id_ex.opcode == 7'b0110111)
                     ex_mem.alu_result <= id_ex.immediate;
-                else if ((id_ex.opcode == 7'b1110011) && (id_ex.funct3 != 3'b000))
+                else if ((id_ex.opcode == 7'b1110011) && (ex_funct3 != 3'b000))
                     ex_mem.alu_result <= csr_read_value;
                 else if ((id_ex.instr_class == 3'd4) && fp_model_writes_integer)
                     ex_mem.alu_result <= fp_integer_result;
@@ -557,13 +675,22 @@ module rv32_pipeline_fwd_core #(
                     ex_mem.alu_result <= alu_result;
 
                 if ((id_ex.instr_class == 3'd4) && (id_ex.opcode == 7'b0100111))
-                    ex_mem.fp_result <= fwd_fp_reg_b; // Store flotante adelantado
+                    ex_mem.fp_result <= fwd_fp_reg_b;
                 else
                     ex_mem.fp_result <= fp_result;
             end
 
             // ID -> ID/EX
-            if (pipeline_flush || load_use_stall) begin
+            if (ex_trap_now) begin
+                id_ex <= '0;
+            end else if (ebreak_wait) begin
+                // Conserva los operandos adelantados mientras drenan MEM y WB
+                id_ex.reg_a    <= fwd_reg_a;
+                id_ex.reg_b    <= fwd_reg_b;
+                id_ex.fp_reg_a <= fwd_fp_reg_a;
+                id_ex.fp_reg_b <= fwd_fp_reg_b;
+                id_ex.fp_reg_c <= fwd_fp_reg_c;
+            end else if (pipeline_flush || load_use_stall) begin
                 id_ex <= '0;
             end else begin
                 id_ex.valid         <= if_id.valid;
@@ -589,10 +716,16 @@ module rv32_pipeline_fwd_core #(
                 id_ex.writes_fp_rd  <= id_writes_fp_rd;
                 id_ex.reads_mem     <= id_reads_mem;
                 id_ex.writes_mem    <= id_writes_mem;
+                id_ex.illegal       <= id_instruction_illegal || !id_decode_valid;
             end
 
             // IF -> IF/ID y PC
-            if (pipeline_flush) begin
+            if (ex_trap_now) begin
+                if_id <= '0;
+            end else if (ebreak_wait) begin
+                pc    <= pc;
+                if_id <= if_id;
+            end else if (pipeline_flush) begin
                 if_id <= '0;
                 pc    <= ex_target_pc;
             end else if (load_use_stall) begin
@@ -627,16 +760,16 @@ module rv32_pipeline_fwd_core #(
     assign wb_instr_out    = mem_wb.instr;
 
     assign stage_valid_out = {mem_wb.valid, ex_mem.valid, id_ex.valid, if_id.valid, !halted};
-    assign stall_active    = load_use_stall;
+    assign stall_active    = load_use_stall || ebreak_wait;
     assign flush_active    = pipeline_flush;
     assign forward_a_out   = forward_a;
     assign forward_b_out   = forward_b;
 
-    assign active_imem     = !halted && !load_use_stall;
+    assign active_imem     = !halted && !load_use_stall && !ebreak_wait;
     assign active_decoder  = if_id.valid;
     assign active_regfile  = if_id.valid || (mem_wb.valid && (mem_wb.writes_int_rd || mem_wb.writes_fp_rd));
     assign active_alu      = id_ex.valid && (id_ex.instr_class != 3'd4);
     assign active_fpu      = id_ex.valid && (id_ex.instr_class == 3'd4);
-    assign active_dmem     = ex_mem.valid && (ex_mem.reads_mem || ex_mem.writes_mem);
+    assign active_dmem     = ex_mem.valid && (ex_mem.reads_mem || ex_mem.writes_mem || (ex_mem.instr_class == 3'd5));
 
 endmodule
