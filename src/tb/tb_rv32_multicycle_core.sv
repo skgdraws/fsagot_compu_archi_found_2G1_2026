@@ -1,5 +1,5 @@
 module tb_rv32_multicycle_core #(
-    parameter IMEM_INIT_FILE = "src/multiciclo/rv32_core_test.hex"
+    parameter IMEM_INIT_FILE = "src/tb/rv32_core_test.hex"
 );
 
     logic clk = 1'b0;
@@ -48,7 +48,7 @@ module tb_rv32_multicycle_core #(
         if (dut.integer_registers.registers[10] !== 32'd12 ||
             dut.integer_registers.registers[11] !== 32'd0 ||
             dut.integer_registers.registers[12] !== 32'd12 ||
-            dut.integer_registers.registers[14] !== 32'd8 ||
+            dut.integer_registers.registers[14] !== 8'd8 ||
             dut.floating_registers.registers[1] !==
                 {32'hFFFF_FFFF, 32'h40A0_0000} ||
             dut.floating_registers.registers[2] !==

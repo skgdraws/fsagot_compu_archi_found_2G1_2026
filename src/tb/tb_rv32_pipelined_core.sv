@@ -1,6 +1,6 @@
 `timescale 1ns/1ps
 
-module tb_rv32_pipelined_cores;
+module tb_rv32_pipelined_core;
 
     logic clk = 1'b0;
     logic reset;
