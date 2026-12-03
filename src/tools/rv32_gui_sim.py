@@ -10,8 +10,11 @@ import tempfile
 import threading
 from typing import Callable
 
+from rv32_image import read_hex
+
 
 ROOT = Path(__file__).resolve().parents[2]
+MAX_INSTRUCTION_BYTES = 65536
 COMMON_SOURCES = tuple(sorted((ROOT / "src" / "common").glob("*.sv")))
 CORE_SOURCES = {
     "uniciclo": (
@@ -93,7 +96,9 @@ class SimulationSnapshot:
     cores: tuple[CoreSnapshot, CoreSnapshot]
 
 
-def _instance_source(model: str, index: int, image_rel_path: str) -> str:
+def _instance_source(
+    model: str, index: int, image_rel_path: str, image_format: str
+) -> str:
     instance = f"processor_{index}"
     signals = (
         f"logic halted_{index}, trap_{index};\n"
@@ -135,10 +140,10 @@ def _instance_source(model: str, index: int, image_rel_path: str) -> str:
             + fwd_tieoff
             + f"""\
 {module} #(
-    .IMEM_BYTES(256),
+    .IMEM_BYTES({MAX_INSTRUCTION_BYTES}),
     .DMEM_BYTES(256),
     .IMEM_INIT_FILE("{image_rel_path}"),
-    .IMEM_INIT_FORMAT("HEX")
+    .IMEM_INIT_FORMAT("{image_format}")
 ) {instance} (
     .clk(clk),
     .reset(reset),
@@ -177,10 +182,10 @@ def _instance_source(model: str, index: int, image_rel_path: str) -> str:
     )
     return signals + f"""\
 {module} #(
-    .IMEM_BYTES(256),
+    .IMEM_BYTES({MAX_INSTRUCTION_BYTES}),
     .DMEM_BYTES(256),
     .IMEM_INIT_FILE("{image_rel_path}"),
-    .IMEM_INIT_FORMAT("HEX")
+    .IMEM_INIT_FORMAT("{image_format}")
 ) {instance} (
     .clk(clk),
     .reset(reset),
@@ -255,9 +260,11 @@ def _core_report(model: str, index: int) -> str:
     return "\n".join(lines)
 
 
-def _interactive_testbench(model_keys: tuple[str, str], image_rel_path: str) -> str:
+def _interactive_testbench(
+    model_keys: tuple[str, str], image_rel_path: str, image_format: str
+) -> str:
     instances = "\n".join(
-        _instance_source(model, index, image_rel_path)
+        _instance_source(model, index, image_rel_path, image_format)
         for index, model in enumerate(model_keys, start=1)
     )
     reports = "\n".join(
@@ -494,17 +501,44 @@ def run_interactive_session(
 
     selected_image = image_path if image_path is not None else IMAGE
     if not selected_image.is_file():
-        raise SimulationError(f"No se encontro la imagen .hex: {selected_image}")
+        raise SimulationError(f"No se encontro la imagen: {selected_image}")
+    image_format = {
+        ".bin": "BIN",
+        ".hex": "HEX",
+    }.get(selected_image.suffix.lower())
+    if image_format is None:
+        raise SimulationError(
+            "Formato de imagen no compatible; selecciona BIN raw o HEX de bytes."
+        )
+    try:
+        image_data = (
+            read_hex(selected_image)
+            if image_format == "HEX"
+            else selected_image.read_bytes()
+        )
+    except (OSError, ValueError) as error:
+        raise SimulationError(f"No se pudo leer la imagen {selected_image}: {error}") from error
+    if not image_data:
+        raise SimulationError(f"La imagen de instrucciones esta vacia: {selected_image}")
+    if len(image_data) > MAX_INSTRUCTION_BYTES:
+        raise SimulationError(
+            f"La imagen ocupa {len(image_data)} bytes; el maximo admitido es "
+            f"{MAX_INSTRUCTION_BYTES}."
+        )
 
     with tempfile.TemporaryDirectory(prefix="rv32_gui_") as temp_name:
         cwd = Path(temp_name)
-        image_rel_path = f"src/tb/{selected_image.name}"
-        image_target = cwd / "src" / "tb" / selected_image.name
+        image_name = f"program{selected_image.suffix.lower()}"
+        image_rel_path = f"src/tb/{image_name}"
+        image_target = cwd / "src" / "tb" / image_name
         image_target.parent.mkdir(parents=True, exist_ok=True)
-        image_target.write_bytes(selected_image.read_bytes())
+        image_target.write_bytes(
+            selected_image.read_bytes() if image_format == "HEX" else image_data
+        )
         testbench = cwd / "tb_gui_interactive.sv"
         testbench.write_text(
-            _interactive_testbench(model_keys, image_rel_path), encoding="ascii"
+            _interactive_testbench(model_keys, image_rel_path, image_format),
+            encoding="ascii",
         )
 
         emit("status", "Creando biblioteca Questa...")

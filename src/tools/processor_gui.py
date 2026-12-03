@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 import queue
 import shutil
 import threading
 import tkinter as tk
-from tkinter import messagebox, scrolledtext, ttk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
+from typing import Callable
 
 from rv32_gui_sim import (
     CoreSnapshot,
@@ -36,6 +39,26 @@ FORWARD_LABELS = {
 }
 
 
+@dataclass(frozen=True)
+class ProcessorMetrics:
+    model: str
+    cycles: int
+    time_ns: int
+    retired: int
+    cpi: str
+    stalls: int
+    flushes: int
+
+
+@dataclass(frozen=True)
+class RunRecord:
+    run: int
+    started: str
+    image: str
+    result: str
+    processors: tuple[ProcessorMetrics, ProcessorMetrics]
+
+
 def _available_images() -> list[str]:
     tb_dir = ROOT / "src" / "tb"
     images = sorted(path.name for path in tb_dir.glob("*.hex"))
@@ -50,7 +73,7 @@ class ProcessorPanel:
         parent: ttk.Frame,
         title: str,
         initial_model: str,
-        on_model_change: callable,
+        on_model_change: Callable[[], None],
     ) -> None:
         self.frame = ttk.LabelFrame(parent, text=title, padding=10)
         self.on_model_change = on_model_change
@@ -63,7 +86,7 @@ class ProcessorPanel:
         self.retired = tk.StringVar(value="Retiradas: --")
         self.trap = tk.StringVar(value="Trap: --")
         self.image_info = tk.StringVar(
-            value=f"Imagen de instrucciones: src/tb/{IMAGE.name}"
+            value=f"Imagen de instrucciones: {IMAGE.name}"
         )
 
         model_row = ttk.Frame(self.frame)
@@ -158,7 +181,7 @@ class ProcessorPanel:
         slot: int,
         image_name: str,
     ) -> None:
-        self.image_info.set(f"Imagen de instrucciones: src/tb/{image_name}")
+        self.image_info.set(f"Imagen de instrucciones: {image_name}")
         self.summary.set(
             f"Ciclo: {snapshot.cycle}    Tiempo simulado: {snapshot.time_ns} ns"
         )
@@ -252,7 +275,7 @@ class ProcessorPanel:
 
             detail = (
                 f"Procesador {slot} - {MODEL_LABELS[model]}\n"
-                f"Imagen: src/tb/{image_name}\n\n"
+                f"Imagen: {image_name}\n\n"
                 + "\n".join(stage_rows)
                 + "\n\nControl de riesgos (Hazards):\n"
                 f"  Stall activo : {'SI' if pipe.stall_active else 'no'}\n"
@@ -273,7 +296,7 @@ class ProcessorPanel:
                 )
             detail += (
                 f"\nProcesador {slot}\n"
-                f"Imagen: src/tb/{image_name}\n"
+                    f"Imagen: {image_name}\n"
                 f"Direccion de instruccion activa: 0x{core.instruction_pc:08X}\n"
                 f"Palabra decodificada: 0x{core.instruction:08X}\n"
                 f"Proxima instruccion en PC 0x{core.pc:08X}: "
@@ -300,6 +323,18 @@ class ProcessorGui:
         self.running = False
         self.after_id: str | None = None
         self.last_snapshot: SimulationSnapshot | None = None
+        self.run_history: list[RunRecord] = []
+        self.run_counter = 0
+        self.active_run_id: int | None = None
+        self.run_started_at = ""
+        self.run_image = IMAGE.name
+        self.run_models: tuple[str, str] = ("uniciclo", "multiciclo")
+        self.run_outcome: str | None = None
+        self.metric_cycles = [0, 0]
+        self.metric_stalls = [0, 0]
+        self.metric_flushes = [0, 0]
+        self.metric_halted = [False, False]
+        self.metric_last_cycle: int | None = None
 
         container = ttk.Frame(root, padding=14)
         container.pack(fill="both", expand=True)
@@ -382,6 +417,7 @@ class ProcessorGui:
         )
         available_imgs = _available_images()
         self.selected_image = tk.StringVar(value=IMAGE.name)
+        self.selected_image_path = IMAGE
         self.image_selector = ttk.Combobox(
             controls,
             textvariable=self.selected_image,
@@ -389,12 +425,29 @@ class ProcessorGui:
             state="readonly",
             width=24,
         )
+        self.image_selector.bind(
+            "<<ComboboxSelected>>", self._select_builtin_image
+        )
         self.image_selector.grid(
             row=1, column=7, columnspan=2, sticky="ew", pady=(7, 0)
         )
+        self.load_image_button = ttk.Button(
+            controls,
+            text="Cargar BIN/HEX...",
+            command=self._browse_image,
+        )
+        self.load_image_button.grid(row=1, column=9, padx=(8, 0), pady=(7, 0))
 
-        panel_frame = ttk.Frame(container)
-        panel_frame.pack(fill="both", expand=True)
+        self.view_tabs = ttk.Notebook(container)
+        self.view_tabs.pack(fill="both", expand=True)
+        execution_tab = ttk.Frame(self.view_tabs, padding=(0, 6, 0, 0))
+        history_tab = ttk.Frame(self.view_tabs, padding=8)
+        self.view_tabs.add(execution_tab, text="Ejecucion")
+        self.view_tabs.add(history_tab, text="Historial (10 pares)")
+
+        self._build_metrics_table(execution_tab)
+        panel_frame = ttk.Frame(execution_tab)
+        panel_frame.pack(fill="both", expand=True, pady=(8, 0))
         self.processors = (
             ProcessorPanel(
                 panel_frame, "Procesador 1", "pipeline", self._update_hazard_controls
@@ -416,9 +469,238 @@ class ProcessorGui:
         panel_frame.columnconfigure(0, weight=1)
         panel_frame.columnconfigure(1, weight=1)
         panel_frame.rowconfigure(0, weight=1)
+        self._build_history_table(history_tab)
         self._update_hazard_controls()
         self.root.after(100, self._drain_events)
         self._mode_changed()
+
+    def _select_builtin_image(self, _event: tk.Event | None = None) -> None:
+        if _event is not None and _event.widget is not self.image_selector:
+            return
+        self.selected_image_path = (
+            ROOT / "src" / "tb" / self.selected_image.get()
+        )
+
+    def _browse_image(self) -> None:
+        selected_path = filedialog.askopenfilename(
+            parent=self.root,
+            title="Seleccionar programa RV32",
+            initialdir=str(self.selected_image_path.parent),
+            filetypes=(
+                ("Imagenes RV32 BIN/HEX", "*.bin *.hex"),
+                ("Binario raw", "*.bin"),
+                ("Imagen hexadecimal", "*.hex"),
+                ("Todos los archivos", "*.*"),
+            ),
+        )
+        if not selected_path:
+            return
+        image_path = Path(selected_path).resolve()
+        if image_path.suffix.lower() not in (".bin", ".hex"):
+            messagebox.showerror(
+                "Formato no compatible",
+                "Selecciona un archivo BIN raw o HEX de bytes.",
+                parent=self.root,
+            )
+            return
+        self.selected_image_path = image_path
+        self.selected_image.set(image_path.name)
+
+    def _build_metrics_table(self, parent: ttk.Frame) -> None:
+        metrics_frame = ttk.LabelFrame(
+            parent,
+            text="Metricas de la ejecucion actual",
+            padding=(8, 4),
+        )
+        metrics_frame.pack(fill="x")
+        self.metrics_table = ttk.Treeview(
+            metrics_frame,
+            columns=("metric", "processor_1", "processor_2"),
+            show="headings",
+            height=6,
+        )
+        self.metrics_table.heading("metric", text="Metrica")
+        self.metrics_table.heading("processor_1", text="Procesador 1")
+        self.metrics_table.heading("processor_2", text="Procesador 2")
+        self.metrics_table.column("metric", width=210, anchor="w", stretch=False)
+        self.metrics_table.column("processor_1", width=240, anchor="center")
+        self.metrics_table.column("processor_2", width=240, anchor="center")
+        self.metrics_table.pack(fill="x", expand=True)
+        self.metric_items: dict[str, str] = {}
+        for key, label in (
+            ("model", "Modelo"),
+            ("cycles", "Ciclos ejecutados"),
+            ("time", "Tiempo simulado (ns)"),
+            ("retired", "Instrucciones retiradas"),
+            ("cpi", "CPI"),
+            ("stalls", "Ciclos con stall"),
+            ("flushes", "Ciclos con flush"),
+        ):
+            self.metric_items[key] = self.metrics_table.insert(
+                "", "end", values=(label, "--", "--")
+            )
+
+    def _build_history_table(self, parent: ttk.Frame) -> None:
+        ttk.Label(
+            parent,
+            text=(
+                "Ultimas 10 ejecuciones pareadas: cada fila contiene metricas "
+                "de ambos procesadores (hasta 20 resultados)."
+            ),
+        ).pack(anchor="w", pady=(0, 6))
+        columns = (
+            "run",
+            "started",
+            "image",
+            "result",
+            "p1_model",
+            "p1_cycles",
+            "p1_time",
+            "p1_retired",
+            "p1_cpi",
+            "p1_stalls",
+            "p1_flushes",
+            "p2_model",
+            "p2_cycles",
+            "p2_time",
+            "p2_retired",
+            "p2_cpi",
+            "p2_stalls",
+            "p2_flushes",
+        )
+        self.history_table = ttk.Treeview(
+            parent,
+            columns=columns,
+            show="headings",
+            height=18,
+        )
+        headings = {
+            "run": "Ejecucion",
+            "started": "Fecha / hora",
+            "image": "Imagen",
+            "result": "Resultado",
+            "p1_model": "P1 modelo",
+            "p1_cycles": "P1 ciclos",
+            "p1_time": "P1 tiempo ns",
+            "p1_retired": "P1 retiradas",
+            "p1_cpi": "P1 CPI",
+            "p1_stalls": "P1 stalls",
+            "p1_flushes": "P1 flushes",
+            "p2_model": "P2 modelo",
+            "p2_cycles": "P2 ciclos",
+            "p2_time": "P2 tiempo ns",
+            "p2_retired": "P2 retiradas",
+            "p2_cpi": "P2 CPI",
+            "p2_stalls": "P2 stalls",
+            "p2_flushes": "P2 flushes",
+        }
+        for column in columns:
+            self.history_table.heading(column, text=headings[column])
+            self.history_table.column(
+                column,
+                width=100 if column not in ("started", "image", "result") else 150,
+                anchor="center",
+                stretch=False,
+            )
+        scrollbar = ttk.Scrollbar(
+            parent, orient="horizontal", command=self.history_table.xview
+        )
+        self.history_table.configure(xscrollcommand=scrollbar.set)
+        self.history_table.pack(fill="both", expand=True)
+        scrollbar.pack(fill="x")
+
+    @staticmethod
+    def _cpi(cycles: int, retired: int) -> str:
+        return f"{cycles / retired:.3f}" if retired else "--"
+
+    def _update_metrics_table(self, snapshot: SimulationSnapshot | None) -> None:
+        if snapshot is None or self.active_run_id is None:
+            values = {
+                "model": ("--", "--"),
+                "cycles": ("--", "--"),
+                "time": ("--", "--"),
+                "retired": ("--", "--"),
+                "cpi": ("--", "--"),
+                "stalls": ("--", "--"),
+                "flushes": ("--", "--"),
+            }
+        else:
+            values = {
+                "model": tuple(MODEL_LABELS[key] for key in self.run_models),
+                "cycles": tuple(str(value) for value in self.metric_cycles),
+                "time": tuple(str(value * 10) for value in self.metric_cycles),
+                "retired": tuple(str(core.retired) for core in snapshot.cores),
+                "cpi": tuple(
+                    self._cpi(self.metric_cycles[index], core.retired)
+                    for index, core in enumerate(snapshot.cores)
+                ),
+                "stalls": tuple(str(value) for value in self.metric_stalls),
+                "flushes": tuple(str(value) for value in self.metric_flushes),
+            }
+        for key, row_id in self.metric_items.items():
+            label = self.metrics_table.item(row_id, "values")[0]
+            self.metrics_table.item(row_id, values=(label, *values[key]))
+
+    def _refresh_history_table(self) -> None:
+        for item in self.history_table.get_children():
+            self.history_table.delete(item)
+        for record in reversed(self.run_history):
+            first, second = record.processors
+            values = (
+                record.run,
+                record.started,
+                record.image,
+                record.result,
+                first.model,
+                first.cycles,
+                first.time_ns,
+                first.retired,
+                first.cpi,
+                first.stalls,
+                first.flushes,
+                second.model,
+                second.cycles,
+                second.time_ns,
+                second.retired,
+                second.cpi,
+                second.stalls,
+                second.flushes,
+            )
+            self.history_table.insert("", "end", values=values)
+
+    def _finish_history(self) -> None:
+        if self.active_run_id is None:
+            return
+        snapshot = self.last_snapshot
+        processors: list[ProcessorMetrics] = []
+        for index, model in enumerate(self.run_models):
+            retired = snapshot.cores[index].retired if snapshot is not None else 0
+            cycles = self.metric_cycles[index]
+            processors.append(
+                ProcessorMetrics(
+                    model=MODEL_LABELS[model],
+                    cycles=cycles,
+                    time_ns=cycles * 10,
+                    retired=retired,
+                    cpi=self._cpi(cycles, retired),
+                    stalls=self.metric_stalls[index],
+                    flushes=self.metric_flushes[index],
+                )
+            )
+        complete = bool(snapshot and all(core.halted for core in snapshot.cores))
+        result = self.run_outcome or ("Completada" if complete else "Detenida")
+        self.run_history.append(
+            RunRecord(
+                run=self.active_run_id,
+                started=self.run_started_at,
+                image=self.run_image,
+                result=result,
+                processors=(processors[0], processors[1]),
+            )
+        )
+        self.run_history = self.run_history[-10:]
+        self._refresh_history_table()
+        self.active_run_id = None
 
     def _update_hazard_controls(self) -> None:
         has_pipeline = any(
@@ -465,6 +747,7 @@ class ProcessorGui:
             return
 
         if self.session_thread is not None and self.session_thread.is_alive():
+            self.run_outcome = "Detenida"
             self.stop_event.set()
             self.start_button.configure(state="disabled")
             self.root.after(100, self._restart_when_stopped)
@@ -490,13 +773,27 @@ class ProcessorGui:
             self.processors[0].model.get(),
             self.processors[1].model.get(),
         )
-        image_path = ROOT / "src" / "tb" / self.selected_image.get()
+        image_path = self.selected_image_path
+        self.run_counter += 1
+        self.active_run_id = self.run_counter
+        self.run_started_at = datetime.now().astimezone().strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
+        self.run_image = image_path.name
+        self.run_models = model_keys
+        self.run_outcome = None
+        self.metric_cycles = [0, 0]
+        self.metric_stalls = [0, 0]
+        self.metric_flushes = [0, 0]
+        self.metric_halted = [False, False]
+        self.metric_last_cycle = None
         self.events = queue.Queue()
         self.requests = queue.Queue()
         self.stop_event = threading.Event()
         self.session_ready = False
         self.pending_step = False
         self.last_snapshot = None
+        self._update_metrics_table(None)
         self.pause()
         for panel in self.processors:
             panel.status.set("Preparando simulacion...")
@@ -506,6 +803,7 @@ class ProcessorGui:
         self.pause_button.configure(state="disabled")
         self.stop_button.configure(state="normal")
         self.image_selector.configure(state="disabled")
+        self.load_image_button.configure(state="disabled")
         for panel in self.processors:
             panel.selector.configure(state="disabled")
         self.session_thread = threading.Thread(
@@ -595,6 +893,8 @@ class ProcessorGui:
 
     def stop(self) -> None:
         self.pause()
+        if self.active_run_id is not None:
+            self.run_outcome = "Detenida"
         if self.stop_event is not None:
             self.stop_event.set()
         self.step_button.configure(state="disabled")
@@ -608,9 +908,34 @@ class ProcessorGui:
             and all(core.halted for core in self.last_snapshot.cores)
         )
 
-    def _handle_snapshot(self, snapshot: SimulationSnapshot, is_initial: bool = False) -> None:
+    def _accumulate_metric_counters(
+        self, snapshot: SimulationSnapshot, is_initial: bool
+    ) -> None:
+        if is_initial or self.metric_last_cycle is None:
+            self.metric_last_cycle = snapshot.cycle
+            self.metric_halted = [core.halted for core in snapshot.cores]
+            return
+
+        cycle_delta = max(0, snapshot.cycle - self.metric_last_cycle)
+        for index, core in enumerate(snapshot.cores):
+            if self.metric_halted[index]:
+                continue
+            self.metric_cycles[index] += cycle_delta
+            if cycle_delta and core.pipeline is not None:
+                if core.pipeline.stall_active:
+                    self.metric_stalls[index] += cycle_delta
+                if core.pipeline.flush_active:
+                    self.metric_flushes[index] += cycle_delta
+        self.metric_last_cycle = snapshot.cycle
+        self.metric_halted = [core.halted for core in snapshot.cores]
+
+    def _handle_snapshot(
+        self, snapshot: SimulationSnapshot, is_initial: bool = False
+    ) -> None:
         self.last_snapshot = snapshot
-        image_name = self.selected_image.get()
+        self._accumulate_metric_counters(snapshot, is_initial)
+        self._update_metrics_table(snapshot)
+        image_name = self.selected_image_path.name
         hazard_panels: list[ProcessorPanel] = []
         for index, (panel, core) in enumerate(
             zip(self.processors, snapshot.cores), start=1
@@ -661,6 +986,7 @@ class ProcessorGui:
                 if event == "ready" and self.mode.get() != EXECUTION_MODES[0]:
                     self.run()
             elif event == "error":
+                self.run_outcome = "Error"
                 self.running = False
                 for panel in self.processors:
                     panel.status.set(f"Error: {value}")
@@ -668,6 +994,7 @@ class ProcessorGui:
                 self.run_button.configure(state="disabled")
                 self.pause_button.configure(state="disabled")
             elif event == "stopped":
+                self._finish_history()
                 self.session_ready = False
                 self.pending_step = False
                 self.running = False
@@ -677,6 +1004,7 @@ class ProcessorGui:
                 self.pause_button.configure(state="disabled")
                 self.stop_button.configure(state="disabled")
                 self.image_selector.configure(state="readonly")
+                self.load_image_button.configure(state="normal")
                 for panel in self.processors:
                     panel.selector.configure(state="normal")
                     if not panel.status.get().startswith("Error:"):

@@ -152,8 +152,10 @@ Ejecuta `python src\tools\processor_gui.py` desde la raiz para abrir la interfaz
 Tkinter. Requiere Questa (`vlib`, `vlog` y `vsim` disponibles en `PATH`). La
 interfaz permite seleccionar cualquiera de los cuatro modelos disponibles
 (`Uniciclo`, `Multiciclo`, `Pipeline (Forwarding)` y `Pipeline (Stalls)`) en
-cada uno de los dos paneles comparativos, asi como elegir la imagen `.hex` de
-`src/tb/` (por ejemplo `rv32_core_test.hex` o `hazards_test.hex`).
+cada uno de los dos paneles comparativos, elegir una imagen `.hex` de `src/tb/`
+(por ejemplo `rv32_core_test.hex` o `hazards_test.hex`) o cargar un archivo
+externo BIN raw / HEX de bytes desde **Cargar BIN/HEX...**. La memoria de
+instrucciones admite hasta 64 KiB; los HEX deben contener un byte por token.
 
 Permite observar ciclo, tiempo simulado (10 ns por ciclo), PC, instruccion activa,
 registros enteros/FP y los 256 bytes de memoria de datos. En los modelos
@@ -163,3 +165,15 @@ cinco etapas (`IF`, `ID`, `EX`, `MEM`, `WB`), detecta burbujas cuando
 funcionales en uso. Incluye avance de un ciclo, ejecucion a ritmo configurable,
 ejecucion continua y la opcion **Pausar ante hazard** para detener la simulacion
 automaticamente cuando se produce un *stall* o un *flush*.
+
+La pestana **Ejecucion** compara por procesador los ciclos ejecutados, tiempo
+simulado, instrucciones retiradas, CPI y ciclos con *stall*/*flush*. La pestana
+**Historial** conserva las 10 ejecuciones pareadas mas recientes (hasta 20
+resultados individuales), incluyendo modelo, imagen y estado de cada corrida.
+Tambien se guardan las metricas parciales si una ejecucion se detiene o falla.
+
+Para programas C compilados en Compiler Explorer (GodBolt) con RISC-V
+`rv32gc`, la GUI no carga el ensamblador `.s` ni el ELF directamente: extrae
+una imagen BIN raw del segmento `.text` y cargala con **Cargar BIN/HEX...**.
+El procedimiento de ensamblado/enlace y la configuración de dirección inicial
+se describen en **Imagen de instrucciones**.
